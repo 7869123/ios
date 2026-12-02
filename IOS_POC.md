@@ -1,6 +1,6 @@
 # iOS 27 跨 App 音频与 PiP 字幕 PoC
 
-## 最新补充（2026-12-02）：0417536 复核的三项竞态修正（源码已改，尚未编译 / 运行，真机未验证）
+## 最新补充（2026-12-02）：0417536 复核的三项竞态修正（SDK 编译与可移植测试通过，真机未验证）
 
 依据独立只读复核（被复核提交 `0417536`）的三项高优先级发现与细化验收条件修改；定位仍是「技术诊断 · 未验收」。
 
@@ -10,7 +10,7 @@
 | 系统终止通知可能被迟到的启动结果覆盖，或被停止状态过滤 | 新增 `CaptureStopLedger`（按会话 + 流身份）：`didStopWithError` 在任何阶段都记录；迟到的 startCapture 成功不覆盖已记录的终止；确认在调用前到达则跳过 `stopCapture()`；调用已发出、收到确认后即使调用报错也算释放完成，无需重试；普通取消后启动才成功且系统未确认时只调用一次；旧流通知不匹配新流 | 五种顺序各一项 |
 | 共享 Speech 入口缺少采集代次检查 | `SpeechAudioSink` 增加采集代次（`CaptureGenerationGate`）：每个流 `attachCapture()`，释放成功后 `detachCapture()`；`append(_:capture:)` 第一步检查代次，旧流的 PCM（格式兼容或不兼容）在格式与时间戳校验前丢弃，不改变当前会话的队列、投递或故障状态 | 代次门本身；`SpeechAudioSink` 依赖 Speech / CoreMedia，只在 iOS 编译，注入 PCM 与轮转前后按序各投递一次仍需 iOS 27 运行时验证（未确认） |
 
-实际触发时序仍需 iOS 27 真机验证（清单 15.22、15.23）。
+验证：[Actions 46891006734](https://github.com/7869123/ios/actions/runs/46891006734)（源 `c3852ce`）core-linux 与 poc-sdk 的 PoC `swift test` 各 24 项通过（含新增 10 项），poc-sdk 的 xcodegen、模拟器 build、iphoneos Release Archive 与未签名 PoC IPA 成功，改动文件无新警告。实际触发时序仍需 iOS 27 真机验证（清单 15.22、15.23）。
 
 ## 最新：本批 SDK / Archive / 未签名 IPA 通过，真机未验证
 

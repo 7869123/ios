@@ -1,9 +1,9 @@
 # AIUtility 开发状态
 
-## 最新（Claude，2026-12-02）：iOS 27 PoC 三项竞态修正（源码，未编译，未触发 CI）
+## 最新（Claude，2026-12-02）：iOS 27 PoC 三项竞态修正，build_apple + build_poc 通过（真机未验证）
 
 - 按 `0417536` 的独立复核修正：旧启动不能使新翻译会话失效（`TranslationPipelineGate`）、系统终止确认不再被迟到启动结果覆盖或被停止状态过滤（`CaptureStopLedger`）、旧采集流不能进入共享 Speech 入口（采集代次）。细节与验收对照见 IOS_POC.md 首节。
-- 新增 10 项可移植测试（`CaptureOwnershipTests`），在 core-linux 与 poc-sdk 的 PoC `swift test` 中运行；本机没有 Swift，尚未编译。按所有者要求未触发 CI。
+- 新增 10 项可移植测试（`CaptureOwnershipTests`）。验证：[Actions 46891006734](https://github.com/7869123/ios/actions/runs/46891006734)（源 `c3852ce`，build_apple + build_poc）全部通过：core-linux（Linux 上 PoC 24 项含新增 10 项）、apple、app、poc-sdk（xcode-27 上 PoC 24 项通过，xcodegen、模拟器 build、iphoneos Release Archive、未签名 PoC IPA 成功）；改动的四个 PoC 源文件没有新警告（剩余警告为原有的 PiP display-layer 弃用与测试里一处未用的 Bool）。
 - 真机清单新增 15.22、15.23。
 
 ## 最新（Claude，2026-11-28）：iPhone 页面标题缩小，build_apple 通过
