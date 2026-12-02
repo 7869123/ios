@@ -18,6 +18,8 @@ import AIUtilityCore
     private enum Input: Sendable { case transcript(SpeechTranscript), tick(TimeInterval) }
     private var input: AsyncStream<Input>.Continuation?
     private let pipeline: SubtitleTranslationSession?
+    /// All pipeline starts and stops go through the gate, so a stale start attempt never acts on a newer session.
+    private let gate: TranslationPipelineGate?
     private let provider: ProviderID
     private let sourceLanguage: SupportedLanguage
     private let languages: TranslationLanguages?
@@ -37,7 +39,9 @@ import AIUtilityCore
         default: target = nil
         }
         self.languages = target.map { TranslationLanguages(source: SourceLanguage(rawValue: sourceLanguage.rawValue) ?? .english, target: $0) }
-        self.pipeline = engine.map { SubtitleTranslationSession(engine: $0) }
+        let pipeline = engine.map { SubtitleTranslationSession(engine: $0) }
+        self.pipeline = pipeline
+        self.gate = pipeline.map { TranslationPipelineGate(pipeline: $0) }
         capture = ScreenAudioProbe(speech: speech)
         if engine != nil { translationState = "等待稳定语音段；无真机结论" }
     }
@@ -73,11 +77,16 @@ import AIUtilityCore
         await stop(expected: nil)
     }
     private func prepareTranslation(session: UInt64) async throws {
-        guard let pipeline else { return }
+        guard let pipeline, let gate else { return }
         guard let languages else { throw AIUtilityError.invalidRequest }
-        let events = try await pipeline.events()
-        let handle = try await pipeline.start(provider: provider, languages: languages)
-        guard lifecycle.accepts(session), !Task.isCancelled else { await pipeline.stop(); throw CancellationError() }
+        let opened = try await gate.open(provider: provider, languages: languages) { [weak self] in
+            self?.lifecycle.accepts(session) ?? false
+        }
+        // No pipeline.stop() here: the stop that rejected this session closes the pipeline through the gate after
+        // this opening finished, and a newer session cannot begin before that release.
+        guard lifecycle.accepts(session), !Task.isCancelled else { throw CancellationError() }
+        let events = opened.events
+        let handle = opened.handle
         revision &+= 1
         let revision = self.revision
         let pair = AsyncStream<Input>.makeStream(bufferingPolicy: .bufferingNewest(32))
@@ -136,8 +145,7 @@ import AIUtilityCore
             speech.stop(); pip.stop()
             // Termination has already attempted capture release; only a user stop retries a failure.
             if !captureAlreadyAttempted { await capture.stop() }
-            await pipeline?.stop()
-            await pipeline?.closeEventStreams()
+            await gate?.close()
             let speechStopped = await speech.waitUntilStopped()
             return capture.isStopped && pip.isStopped && speechStopped
         }

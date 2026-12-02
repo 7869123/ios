@@ -1,5 +1,11 @@
 # AIUtility 开发状态
 
+## 最新（Claude，2026-12-02）：iOS 27 PoC 三项竞态修正（源码，未编译，未触发 CI）
+
+- 按 `0417536` 的独立复核修正：旧启动不能使新翻译会话失效（`TranslationPipelineGate`）、系统终止确认不再被迟到启动结果覆盖或被停止状态过滤（`CaptureStopLedger`）、旧采集流不能进入共享 Speech 入口（采集代次）。细节与验收对照见 IOS_POC.md 首节。
+- 新增 10 项可移植测试（`CaptureOwnershipTests`），在 core-linux 与 poc-sdk 的 PoC `swift test` 中运行；本机没有 Swift，尚未编译。按所有者要求未触发 CI。
+- 真机清单新增 15.22、15.23。
+
 ## 最新（Claude，2026-11-28）：iPhone 页面标题缩小，build_apple 通过
 
 - 所有者反馈 iPhone 预览字太大：字号本身是系统默认，主要是导航栏标题加 34pt 页面大标题占了首屏近三分之一。底部标签栏布局（iPhone、iPad 窄窗口）下页面标题改为 `.title2`（22pt），页面边距 20→16、上下 20→12，标题块间距收紧；iPad 侧边栏布局不变。

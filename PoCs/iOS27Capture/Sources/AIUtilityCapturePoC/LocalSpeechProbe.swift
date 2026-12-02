@@ -36,6 +36,17 @@ final class SpeechAudioSink: @unchecked Sendable {
     private var buffer = AudioRolloverBuffer<OwnedAudioSample>()
     private var format: CMFormatDescription?
     private var worker: UUID?
+    private var captureGate = CaptureGenerationGate()
+
+    /// The capture probe attaches each new stream; packets from an older stream are dropped from then on.
+    func attachCapture() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        return captureGate.attach()
+    }
+    func detachCapture(_ id: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        captureGate.detach(id)
+    }
 
     func install(_ value: SFSpeechAudioBufferRecognitionRequest) -> UUID? {
         lock.lock(); defer { lock.unlock() }
@@ -71,8 +82,11 @@ final class SpeechAudioSink: @unchecked Sendable {
     func snapshot() -> AudioRolloverSnapshot {
         lock.lock(); defer { lock.unlock() }; return buffer.snapshot()
     }
-    func append(_ buffer: CMSampleBuffer) {
+    func append(_ buffer: CMSampleBuffer, capture: UUID) {
         lock.lock(); defer { lock.unlock() }
+        // First check: an older stream's packets, format-compatible or not, never reach format or timestamp
+        // validation, so they cannot change this session's queue, delivery or failure state.
+        guard captureGate.accepts(capture) else { return }
         guard let session = self.buffer.session,
               self.buffer.phase == .live || self.buffer.phase == .buffering else { return }
         guard CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer),

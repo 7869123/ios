@@ -1,5 +1,17 @@
 # iOS 27 跨 App 音频与 PiP 字幕 PoC
 
+## 最新补充（2026-12-02）：0417536 复核的三项竞态修正（源码已改，尚未编译 / 运行，真机未验证）
+
+依据独立只读复核（被复核提交 `0417536`）的三项高优先级发现与细化验收条件修改；定位仍是「技术诊断 · 未验收」。
+
+| 发现 | 修正 | 可移植测试（core-linux / poc-sdk 的 `swift test`） |
+|---|---|---|
+| 旧启动任务能使新翻译会话失效：A 迟到调用 `pipeline.start()`，或拿到旧 handle 后迟到调用无条件 `pipeline.stop()` | 新增 `TranslationPipelineGate`：订阅与 start 在一个受跟踪的开启任务里完成，start 前在主 actor 复核会话；任何新开启或释放都先取消并等待在途开启；删除 A 的无条件 `pipeline.stop()`，改由拒绝 A 的那次释放（`gate.close()`）在 A 的开启结束后停止 pipeline，新会话只能在释放完成后开始 | 两个暂停点（订阅后、拿到 handle 后）分别验证：恢复 A 后 B 的标记输入仍产出 B 的译文、A 的迟到输入被忽略；`close()` 等待在途开启 |
+| 系统终止通知可能被迟到的启动结果覆盖，或被停止状态过滤 | 新增 `CaptureStopLedger`（按会话 + 流身份）：`didStopWithError` 在任何阶段都记录；迟到的 startCapture 成功不覆盖已记录的终止；确认在调用前到达则跳过 `stopCapture()`；调用已发出、收到确认后即使调用报错也算释放完成，无需重试；普通取消后启动才成功且系统未确认时只调用一次；旧流通知不匹配新流 | 五种顺序各一项 |
+| 共享 Speech 入口缺少采集代次检查 | `SpeechAudioSink` 增加采集代次（`CaptureGenerationGate`）：每个流 `attachCapture()`，释放成功后 `detachCapture()`；`append(_:capture:)` 第一步检查代次，旧流的 PCM（格式兼容或不兼容）在格式与时间戳校验前丢弃，不改变当前会话的队列、投递或故障状态 | 代次门本身；`SpeechAudioSink` 依赖 Speech / CoreMedia，只在 iOS 编译，注入 PCM 与轮转前后按序各投递一次仍需 iOS 27 运行时验证（未确认） |
+
+实际触发时序仍需 iOS 27 真机验证（清单 15.22、15.23）。
+
 ## 最新：本批 SDK / Archive / 未签名 IPA 通过，真机未验证
 
 被测源 `05508ba`，[42739095920](https://github.com/7869123/ios/actions/runs/42739095920) completed / success，poc-sdk job 129575894124。Xcode 27.1（27A9275）、iOS 27.1：xcodegen=0、模拟器 build=0、iphoneos Release Archive=0，Archive 确认 -swift-version 6。可移植生命周期 14 通过/0 跳过/0 失败，未签名 PoC IPA 打包和 13 项预安装检查成功。

@@ -24,8 +24,10 @@ RULES = {
 }
 
 
-# Placeholder local identity, Claude co-authoring, and the CI bot that commits review previews.
+# Placeholder local identity, Claude co-authoring, the owner's GitHub noreply identity (requested 2026-12-02),
+# and the CI bot that commits review previews.
 ALLOWED_AUTHORS = {"aiutility@localhost", "noreply@anthropic.com",
+                   "112194185+7869123@users.noreply.github.com",
                    "41898283+github-actions[bot]@users.noreply.github.com"}
 
 

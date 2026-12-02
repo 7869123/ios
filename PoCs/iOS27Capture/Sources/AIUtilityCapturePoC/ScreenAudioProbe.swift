@@ -16,17 +16,19 @@ public struct CaptureMetrics: Sendable {
 @available(iOS 27.0, *)
 private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     let speech: SpeechAudioSink
+    /// This stream's capture generation; the sink drops packets from any other generation.
+    let generation: UUID
     let publish: @Sendable (CaptureMetrics) -> Void
     // Confined to the serial sampleHandlerQueue.
     private var buffers = 0
     private var samples = 0
-    init(speech: SpeechAudioSink, publish: @escaping @Sendable (CaptureMetrics) -> Void) {
-        self.speech = speech; self.publish = publish
+    init(speech: SpeechAudioSink, generation: UUID, publish: @escaping @Sendable (CaptureMetrics) -> Void) {
+        self.speech = speech; self.generation = generation; self.publish = publish
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer) else { return }
         buffers += 1; samples += CMSampleBufferGetNumSamples(buffer)
-        speech.append(buffer)
+        speech.append(buffer, capture: generation)
         if buffers == 1 || buffers % 30 == 0 {
             let description = CMSampleBufferGetFormatDescription(buffer).flatMap { CMAudioFormatDescriptionGetStreamBasicDescription($0) }?.pointee
             publish(CaptureMetrics(audioBuffers: buffers, audioSamples: samples,
@@ -74,10 +76,12 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     private var pickerRegistered = false
     private var starting = false
     private var startTask: Task<Void, Never>?
-    /// True only between a successful startCapture and a stop (ours or the system's). stopCapture on a stream that
-    /// never started or that the system already stopped returns an error, which used to leave the probe stuck in
-    /// releaseFailed with no way to restart.
-    private var captureRunning = false
+    /// Whether stopCapture is still owed for the current stream: only after a successful startCapture and before the
+    /// system confirmed termination. stopCapture on a stream that never started or that the system already stopped
+    /// returns an error, which used to leave the probe stuck in releaseFailed with no way to restart.
+    private var stopLedger = CaptureStopLedger()
+    /// Generation of the stream allowed to feed speech; detached when the stream is released.
+    private var captureGeneration: UUID?
     var isStopped: Bool { lifecycle.phase == .idle }
     var onTermination: (() async -> Void)?
     public init(speech: LocalSpeechProbe) { self.speech = speech; super.init() }
@@ -115,7 +119,9 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         configuration.channelCount = 1
         configuration.width = 16; configuration.height = 16
         // minimumFrameInterval is unavailable on iOS (iOS 27.1 SDK); screen frames are discarded anyway.
-        let output = CaptureOutput(speech: speech.sink) { [weak self] metrics in
+        let generation = speech.sink.attachCapture()
+        captureGeneration = generation
+        let output = CaptureOutput(speech: speech.sink, generation: generation) { [weak self] metrics in
             Task { @MainActor [weak self] in
                 guard let self, self.lifecycle.accepts(session) else { return }
                 self.metrics = metrics
@@ -123,12 +129,14 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         }
         let stream = SCStream(filter: filter, configuration: configuration, delegate: callbacks)
         self.output = output; self.stream = stream
+        stopLedger.attach(stream: ObjectIdentifier(stream), session: session)
         do {
             // iOS sample uses a screen output on every stream. Screen frames are discarded.
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
             try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
             try await stream.startCapture()
-            captureRunning = true
+            // A system termination that arrived while startCapture was pending stays recorded.
+            stopLedger.didStart(stream: ObjectIdentifier(stream), session: session)
             // stop() owns this stream and waits for this task before stopping it exactly once.
             guard lifecycle.accepts(session), !Task.isCancelled else { return }
             lifecycle.didStart(session)
@@ -155,14 +163,21 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         startTask = nil
         pendingStart?.cancel()
         await pendingStart?.value
-        if let stoppingStream, captureRunning {
-            do { try await stoppingStream.stopCapture(); captureRunning = false }
+        // Skipped when the system already confirmed this stream's termination; called once after a late start.
+        if let stoppingStream, stopLedger.needsStopCall {
+            do { try await stoppingStream.stopCapture() }
             catch {
-                // Keep ownership and block a replacement stream until an explicit stop retry succeeds.
-                state = "stopCapture 返回错误；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
-                return false
+                // Confirmation that arrived while the call was in flight completes the release without a retry.
+                guard stopLedger.releasedDespiteStopError else {
+                    // Keep ownership and block a replacement stream until an explicit stop retry succeeds.
+                    state = "stopCapture 返回错误；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
+                    return false
+                }
             }
         }
+        stopLedger.detach()
+        if let captureGeneration { speech.sink.detachCapture(captureGeneration) }
+        captureGeneration = nil
         withExtendedLifetime((stoppingOutput, stoppingCallbacks)) {}
         stream = nil; output = nil; callbacks = nil
         starting = false
@@ -171,8 +186,10 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     }
     fileprivate func terminate(session: UInt64, source: ObjectIdentifier?, message: String,
                                streamAlreadyStopped: Bool = false) async {
+        // Record the system's termination of this exact stream in every phase (also while starting or stopping), so
+        // neither a late startCapture result nor the stop state can hide it. An older stream no longer matches.
+        if streamAlreadyStopped, let source { stopLedger.systemDidStop(stream: source, session: session) }
         guard lifecycle.accepts(session), source == nil || source == stream.map(ObjectIdentifier.init) else { return }
-        if streamAlreadyStopped { captureRunning = false }
         let notify = onTermination
         await stop()
         // stop() keeps restart blocked until release finishes. No stale callback may stop a newer session.

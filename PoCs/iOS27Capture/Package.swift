@@ -9,7 +9,7 @@ let package = Package(
     dependencies: [.package(path: "../../Packages/AIUtilityCore")],
     targets: [
         .target(name: "AIUtilityCapturePoC", dependencies: [.product(name: "AIUtilityCore", package: "AIUtilityCore")]),
-        .testTarget(name: "AIUtilityCapturePoCTests", dependencies: ["AIUtilityCapturePoC"])
+        .testTarget(name: "AIUtilityCapturePoCTests", dependencies: ["AIUtilityCapturePoC", .product(name: "AIUtilityCore", package: "AIUtilityCore")])
     ],
     swiftLanguageModes: [.v6]
 )
