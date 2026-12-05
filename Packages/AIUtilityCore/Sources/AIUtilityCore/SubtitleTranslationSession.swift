@@ -31,7 +31,9 @@ public struct SubtitlePolicy: Sendable {
 }
 
 /// Bounded cumulative-hypothesis reducer. No context is sent beyond the emitted segment.
-/// Already committed prefixes cannot be revised by a late recognizer hypothesis.
+/// Already committed prefixes cannot be revised by a late recognizer hypothesis. When the recognizer only
+/// re-punctuates, re-cases or corrects a few words inside the committed prefix, the confirmed boundary is mapped
+/// onto the new hypothesis: nothing before it is sent again and new sentences after it are still emitted.
 struct SubtitleSegmenter: Sendable {
     let policy: SubtitlePolicy
     private var utterance: UUID?
@@ -64,6 +66,17 @@ struct SubtitleSegmenter: Sendable {
         }
         let committed = String(hypothesis.prefix(consumed))
         guard value.text.hasPrefix(committed) else {
+            if let boundary = Self.confirmedBoundary(committed: committed, in: value.text) {
+                // Only punctuation, case or a few words inside the confirmed region changed. That region stays
+                // published as is and is never sent again; whatever follows the mapped boundary is new content.
+                hypothesis = value.text; consumed = boundary
+                sequence = value.sequence; lastTimestamp = value.timestamp; lastChanged = value.timestamp
+                // A rewritten partial is not stable yet: the next agreeing partial, a flush or the final emits it.
+                guard value.isFinal else { return output }
+                output += drain(stableCount: hypothesis.count, final: true)
+                retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0
+                return output
+            }
             // The recognizer invalidated this hypothesis, including its uncommitted tail.
             // Keep the published prefix immutable, but never flush the obsolete tail later.
             hypothesis = committed
@@ -111,11 +124,89 @@ struct SubtitleSegmenter: Sendable {
                 // waiting forever (previously this stalled until silence or a final result).
                 boundary = end
             } else { break }
-            let text = String(characters[consumed..<boundary]).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Closing punctuation at the start belongs to the previous, already confirmed sentence.
+            let piece = characters[consumed..<boundary].drop(while: { $0.isWhitespace || Self.closingPunctuation.contains($0) })
+            let text = String(piece).trimmingCharacters(in: .whitespacesAndNewlines)
             consumed = boundary
-            if !text.isEmpty { output.append(text) }
+            // A punctuation-only remainder (for example a final that only adds "!") is not a new subtitle.
+            if text.contains(where: { Self.isComparable($0) }) { output.append(text) }
         }
         return output
+    }
+
+    private static let closingPunctuation: Set<Character> = [
+        ".", "!", "?", "。", "！", "？", ",", "，", "、", ";", "；", ":", "：", ")", "）", "」", "』", "”", "’",
+    ]
+    /// Characters that carry content. Whitespace and punctuation are ignored when matching a rewritten prefix.
+    private static func isComparable(_ character: Character) -> Bool {
+        !character.isWhitespace && !character.isPunctuation
+    }
+
+    /// Maps the confirmed (already emitted) prefix onto a rewritten hypothesis. Returns the Character offset in
+    /// `text` where new content starts, or nil when the rewrite changed too much of the confirmed prefix to align
+    /// it safely (then the old invalidation rule applies). Comparison is case-insensitive and ignores whitespace
+    /// and punctuation; at most a quarter of the confirmed content characters (and never more than 48) may differ.
+    static func confirmedBoundary(committed: String, in text: String) -> Int? {
+        let confirmed = Array(committed).filter { isComparable($0) }.map { $0.lowercased() }
+        let characters = Array(text)
+        var keys: [String] = []
+        var offsets: [Int] = []
+        for (offset, character) in characters.enumerated() where isComparable(character) {
+            keys.append(character.lowercased()); offsets.append(offset)
+        }
+        var shared = 0
+        while shared < confirmed.count, shared < keys.count, confirmed[shared] == keys[shared] { shared += 1 }
+        var matched = shared
+        if shared < confirmed.count {
+            let allowed = min(48, confirmed.count / 4)
+            guard let extra = alignedPrefixLength(Array(confirmed[shared...]), Array(keys[shared...]), allowed: allowed)
+            else { return nil }
+            matched += extra
+        }
+        var boundary = matched == 0 ? 0 : offsets[matched - 1] + 1
+        while boundary < characters.count,
+              characters[boundary].isWhitespace || closingPunctuation.contains(characters[boundary]) { boundary += 1 }
+        return boundary
+    }
+
+    /// Banded edit distance between all of `confirmed` and a prefix of `candidate`. Returns the candidate prefix
+    /// length with the fewest edits, or nil when every alignment needs more than `allowed` edits. Ties keep the
+    /// shorter prefix so new words are not swallowed into the confirmed region. Work is bounded by the band.
+    private static func alignedPrefixLength(_ confirmed: [String], _ candidate: [String], allowed: Int) -> Int? {
+        guard allowed > 0, !confirmed.isEmpty else { return nil }
+        let rows = confirmed.count
+        let width = min(candidate.count, rows + allowed)
+        let unreachable = Int.max / 4
+        var previous = [Int](repeating: unreachable, count: width + 1)
+        var current = [Int](repeating: unreachable, count: width + 1)
+        for column in 0...min(width, allowed) { previous[column] = column }
+        for row in 1...rows {
+            let low = max(0, row - allowed)
+            let high = min(width, row + allowed)
+            guard low <= high else { return nil }
+            if low > 0 { current[low - 1] = unreachable }
+            var rowBest = unreachable
+            for column in low...high {
+                var cost = previous[column] + 1
+                if column > 0 {
+                    let substitution = previous[column - 1] + (confirmed[row - 1] == candidate[column - 1] ? 0 : 1)
+                    cost = min(cost, substitution, current[column - 1] + 1)
+                }
+                current[column] = cost
+                rowBest = min(rowBest, cost)
+            }
+            guard rowBest <= allowed else { return nil }
+            swap(&previous, &current)
+        }
+        let low = max(0, rows - allowed)
+        let high = min(width, rows + allowed)
+        guard low <= high else { return nil }
+        var best = -1
+        var bestCost = allowed + 1
+        for column in low...high where previous[column] < bestCost {
+            best = column; bestCost = previous[column]
+        }
+        return best >= 0 ? best : nil
     }
 }
 
