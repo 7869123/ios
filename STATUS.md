@@ -1,5 +1,10 @@
 # AIUtility 开发状态
 
+## 最新（Claude，2026-12-05）：泄漏检测按证据给结论（单独 PR，待 CI）
+
+- 审查第一批第 1 项（P1）。`LeakAnalysis` 的结论分为「发现异常 / 未发现异常 / 证据不足」，另有「未开 VPN / 代理，不判断泄漏」；新增公开类型 `LeakVerdict` 与 `LeakAnalysis.verdict(_:)`，`LeakFinding.Severity` 的 `.ok` 改为 `.clear` 并新增 `.inconclusive`。探测超时、失败或只有无法比较的结果时一律不显示绿色；VPN 开启不再算作通过的证据。界面图标与说明同步，旧的 `.ok` 测试改写，新增 5 项测试。规则见 NETWORK_TOOLS.md。
+- 验收：没有足够证据，界面绝不显示通过。尚未编译，未在真机验证。
+
 ## 最新（Claude，2026-12-02）：iOS 27 PoC 三项竞态修正，build_apple + build_poc 通过（真机未验证）
 
 - 按 `0417536` 的独立复核修正：旧启动不能使新翻译会话失效（`TranslationPipelineGate`）、系统终止确认不再被迟到启动结果覆盖或被停止状态过滤（`CaptureStopLedger`）、旧采集流不能进入共享 Speech 入口（采集代次）。细节与验收对照见 IOS_POC.md 首节。

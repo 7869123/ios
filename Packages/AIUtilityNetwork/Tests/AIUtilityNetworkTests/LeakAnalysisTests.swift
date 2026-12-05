@@ -11,6 +11,7 @@ private let geo: [String: IPGeo] = [
     "198.51.100.53": IPGeo(ip: "198.51.100.53", countryCode: "AA", country: "Home", asn: 64501, organization: "Home ISP"),
     "203.0.113.53": IPGeo(ip: "203.0.113.53", countryCode: "BB", country: "Exit", asn: 64500, organization: "Exit Hosting"),
     "2001:db8::10": IPGeo(ip: "2001:db8::10", countryCode: "AA", country: "Home", asn: 64501, organization: "Home ISP"),
+    "2001:db8::20": IPGeo(ip: "2001:db8::20", countryCode: "BB", country: "Exit", asn: 64500, organization: "Exit Hosting"),
 ]
 private let vpn = TunnelState.classify(scopedInterfaces: ["utun4", "en0"], httpProxyEnabled: false)
 private let direct = TunnelState.classify(scopedInterfaces: ["en0"], httpProxyEnabled: false)
@@ -38,10 +39,12 @@ struct LeakAnalysisTests {
                                  geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(findings.first?.kind == .summary)
-        #expect(findings.first?.title.contains("未开 VPN") == true)
+        #expect(findings.first?.title == "未开 VPN / 代理，不判断泄漏")
+        #expect(findings.first?.severity == .info) // Never shown as passed without a VPN / proxy.
+        #expect(LeakAnalysis.verdict(o) == .notApplicable)
         #expect(findings.allSatisfy { $0.severity != .warning })
-        #expect(severities(findings, .webRTC) == [.ok])
-        #expect(severities(findings, .dns) == [.ok])
+        #expect(severities(findings, .webRTC) == [.clear])
+        #expect(severities(findings, .dns) == [.info])
     }
 
     @Test func udpBypassingTheVPNIsAWarning() {
@@ -49,9 +52,11 @@ struct LeakAnalysisTests {
                                  dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil)], geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(findings.first?.severity == .warning)
+        #expect(findings.first?.title == "发现异常")
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
         #expect(severities(findings, .webRTC) == [.warning])
         #expect(findings.first { $0.kind == .webRTC }?.detail.contains(homeIP + "（AA AS64501 Home ISP）") == true)
-        #expect(severities(findings, .dns) == [.ok])
+        #expect(severities(findings, .dns) == [.clear])
     }
 
     @Test func sameUDPDifferenceWithoutVPNIsOnlyInformation() {
@@ -59,7 +64,7 @@ struct LeakAnalysisTests {
                                  geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(severities(findings, .webRTC) == [.info])
-        #expect(findings.first?.severity == .ok)
+        #expect(findings.first?.severity == .info)
     }
 
     @Test func webRTCReflexiveCandidateCounts() {
@@ -74,7 +79,7 @@ struct LeakAnalysisTests {
         // HTTPS only over IPv4; a v6 STUN answer cannot be compared with it.
         let o = LeakObservations(tunnel: vpn, egress: egress(exitIP), stun: ["Google STUN": STUN.Endpoint(address: "2001:db8::10", port: 5000)],
                                  geo: geo)
-        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.ok])
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
     }
 
     @Test func resolverOutsideTheExitCountryIsADNSWarning() {
@@ -84,12 +89,14 @@ struct LeakAnalysisTests {
                                  geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(severities(findings, .dns) == [.warning])
-        #expect(findings.first?.title == "发现可能的泄漏")
+        #expect(findings.first?.title == "发现异常")
     }
 
     @Test func noDNSAnswerIsReported() {
         let o = LeakObservations(tunnel: direct, egress: egress(homeIP), dns: ["whoami.ds.akahelp.net": nil], geo: geo)
-        #expect(LeakAnalysis.findings(o).first { $0.kind == .dns }?.title == "没有取到 DNS 解析器")
+        let dns = LeakAnalysis.findings(o).first { $0.kind == .dns }
+        #expect(dns?.title == "DNS：证据不足")
+        #expect(dns?.severity == .inconclusive)
     }
 
     @Test func ipv6OnAnotherNetworkUnderVPN() {
@@ -104,14 +111,69 @@ struct LeakAnalysisTests {
                                  stun: ["Cloudflare STUN": STUN.Endpoint(address: exitIP, port: 5000)], geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(severities(findings, .splitRouting) == [.info])
-        #expect(findings.first?.title == "开着 VPN / 代理，未发现泄漏")
+        // UDP matches, but DNS and IPv6 had nothing to compare: the VPN being on is not evidence.
+        #expect(findings.first?.title == "证据不足")
+        #expect(findings.first?.severity == .inconclusive)
+        #expect(findings.first?.detail.contains("DNS、IPv6") == true)
         #expect(findings.first?.detail.contains("utun4") == true)
     }
 
     @Test func nothingReachableStillGivesASummary() {
         let findings = LeakAnalysis.findings(LeakObservations(tunnel: direct))
         #expect(findings.first?.kind == .summary)
-        #expect(findings.allSatisfy { $0.severity != .warning })
+        #expect(findings.allSatisfy { $0.severity != .warning && $0.severity != .clear })
+    }
+
+    @Test func vpnWithEveryProbeFailingIsNeverClear() {
+        let o = LeakObservations(tunnel: vpn, stun: ["Cloudflare STUN": nil, "Google STUN": nil],
+                                 dns: ["whoami.ds.akahelp.net": nil])
+        let findings = LeakAnalysis.findings(o)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        #expect(findings.first?.title == "证据不足")
+        #expect(findings.first?.severity == .inconclusive)
+        #expect(findings.allSatisfy { $0.severity != .clear })
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(severities(findings, .dns) == [.inconclusive])
+        #expect(severities(findings, .ipv6) == [.inconclusive])
+    }
+
+    @Test func vpnWithEveryCheckComparableAndMatchingIsClear() {
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"),
+                                 stun: ["Cloudflare STUN": STUN.Endpoint(address: exitIP, port: 5000)],
+                                 dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil)], geo: geo)
+        let findings = LeakAnalysis.findings(o)
+        #expect(LeakAnalysis.verdict(o) == .clear)
+        #expect(findings.first?.title == "未发现异常")
+        #expect(findings.first?.severity == .clear)
+        #expect(severities(findings, .webRTC) == [.clear])
+        #expect(severities(findings, .dns) == [.clear])
+        #expect(severities(findings, .ipv6) == [.clear])
+    }
+
+    @Test func oneTimedOutCheckKeepsTheVerdictInconclusive() {
+        // Same as the clear case, but UDP had no answer (STUN timed out, WebRTC gave nothing).
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: ["Cloudflare STUN": nil],
+                                 dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil)], geo: geo)
+        let findings = LeakAnalysis.findings(o)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        #expect(findings.first?.detail.contains("UDP / WebRTC") == true)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+    }
+
+    @Test func missingGeoOrASNIsNotComparable() {
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::99"),
+                                 stun: ["Cloudflare STUN": STUN.Endpoint(address: exitIP, port: 5000)],
+                                 dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.99", clientSubnet: nil)], geo: geo)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .dns) == [.inconclusive])
+        #expect(severities(findings, .ipv6) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func noWebExitMakesUDPInconclusive() {
+        let o = LeakObservations(tunnel: vpn, stun: ["Cloudflare STUN": STUN.Endpoint(address: homeIP, port: 5000)], geo: geo)
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
     }
 }
 
@@ -120,7 +182,7 @@ struct ReviewSampleTests {
     @Test func leakSampleShowsEverySeverity() {
         let findings = LeakAnalysis.findings(NetworkReviewSamples.leak)
         #expect(findings.first?.severity == .warning)
-        #expect(Set(findings.map(\.severity)) == [.ok, .info, .warning])
+        #expect(Set(findings.map(\.severity)) == [.clear, .info, .inconclusive, .warning])
         #expect(NetworkReviewSamples.leak.webRTC?.count == 2)
     }
 }

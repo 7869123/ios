@@ -74,8 +74,10 @@ public struct LeakObservations: Sendable, Equatable {
 }
 
 public struct LeakFinding: Sendable, Equatable, Identifiable {
+    /// `clear` only when the check had comparable evidence that matched; a probe that failed, timed out or gave only
+    /// results that cannot be compared is `inconclusive`, never `clear`.
     public enum Severity: Int, Sendable, Comparable {
-        case ok, info, warning
+        case clear, info, inconclusive, warning
         public static func < (a: Severity, b: Severity) -> Bool { a.rawValue < b.rawValue }
     }
     public enum Kind: String, Sendable { case webRTC, dns, ipv6, splitRouting, summary }
@@ -86,37 +88,86 @@ public struct LeakFinding: Sendable, Equatable, Identifiable {
     public var id: String { kind.rawValue + title }
 }
 
+/// The overall answer. A VPN or proxy being on is never evidence by itself.
+public enum LeakVerdict: Sendable, Equatable {
+    /// At least one comparison showed traffic leaving outside the VPN / proxy.
+    case anomaly
+    /// VPN / proxy on, and UDP, DNS and IPv6 each had comparable evidence that matched the web exit.
+    case clear
+    /// VPN / proxy on, nothing anomalous, but at least one of those checks lacked comparable evidence.
+    case inconclusive
+    /// No VPN / proxy detected: exit information only, no leak judgement.
+    case notApplicable
+}
+
 /// Plain rules over the observations. A difference only counts as a leak while a VPN or proxy is on: without
 /// one, every path is expected to show the same real address.
 public enum LeakAnalysis {
-    public static func findings(_ o: LeakObservations) -> [LeakFinding] {
-        let tunnelOn = o.tunnel.vpnActive || o.tunnel.httpProxy
-        let https: [EgressObservation] = o.egress.values.compactMap { $0 }.filter { $0.source != .ipipDomestic }
-        var out: [LeakFinding] = []
-        out += webRTCFindings(o, https: https, tunnelOn: tunnelOn)
-        out += dnsFindings(o, https: https, tunnelOn: tunnelOn)
-        out += ipv6Findings(o, tunnelOn: tunnelOn)
-        out += splitRoutingFindings(o, https: https)
+    /// The checks that must all be `clear` for the overall `clear` verdict.
+    static let requiredChecks: [LeakFinding.Kind] = [.webRTC, .dns, .ipv6]
 
-        let worst = out.map(\.severity).max() ?? .ok
-        let title: String
-        if worst == .warning {
-            title = "发现可能的泄漏"
-        } else if tunnelOn {
-            title = "开着 VPN / 代理，未发现泄漏"
-        } else {
-            title = "未开 VPN / 代理，以下是当前网络的出口信息"
-        }
-        let detail: String
+    public static func verdict(_ o: LeakObservations) -> LeakVerdict { verdict(checks(o), tunnelOn: isTunnelOn(o)) }
+
+    public static func findings(_ o: LeakObservations) -> [LeakFinding] {
+        var out = checks(o)
+        let result = verdict(out, tunnelOn: isTunnelOn(o))
+        let tunnel: String
         if o.tunnel.vpnActive {
-            detail = "检测到 VPN 接口：" + o.tunnel.vpnInterfaces.joined(separator: "、")
+            tunnel = "检测到 VPN 接口：" + o.tunnel.vpnInterfaces.joined(separator: "、") + "。"
         } else if o.tunnel.httpProxy {
-            detail = "检测到系统 HTTP 代理。"
+            tunnel = "检测到系统 HTTP 代理。"
         } else {
-            detail = "未检测到 VPN 或系统代理（路由器上的代理从手机上看不到）。"
+            tunnel = "未检测到 VPN 或系统代理（App 自带的代理和路由器上的代理从手机上看不到）。"
         }
-        out.insert(LeakFinding(kind: .summary, severity: worst == .warning ? .warning : .ok, title: title, detail: detail), at: 0)
+        let summary: LeakFinding
+        switch result {
+        case .anomaly:
+            summary = LeakFinding(kind: .summary, severity: .warning, title: "发现异常",
+                                  detail: "至少一项检查发现流量没有经过 VPN / 代理，见下方标红的项目。" + tunnel)
+        case .clear:
+            summary = LeakFinding(kind: .summary, severity: .clear, title: "未发现异常",
+                                  detail: "UDP、DNS、IPv6 三项都取到了可以比较的结果，均与网页出口一致。" + tunnel
+                                    + "这只说明这几项观测没有发现泄漏。")
+        case .inconclusive:
+            let missing = requiredChecks.filter { kind in !out.contains { $0.kind == kind && $0.severity == .clear } }
+                .map(checkName).joined(separator: "、")
+            summary = LeakFinding(kind: .summary, severity: .inconclusive, title: "证据不足",
+                                  detail: "没有发现异常，但" + missing + "没有取到可以比较的结果，不能判断是否泄漏。开着 VPN / 代理本身不能说明没有泄漏。" + tunnel)
+        case .notApplicable:
+            summary = LeakFinding(kind: .summary, severity: .info, title: "未开 VPN / 代理，不判断泄漏",
+                                  detail: "下面只列出当前网络的出口信息。" + tunnel)
+        }
+        out.insert(summary, at: 0)
         return out
+    }
+
+    static func isTunnelOn(_ o: LeakObservations) -> Bool { o.tunnel.vpnActive || o.tunnel.httpProxy }
+
+    static func checks(_ o: LeakObservations) -> [LeakFinding] {
+        let tunnelOn = isTunnelOn(o)
+        let https: [EgressObservation] = o.egress.values.compactMap { $0 }.filter { $0.source != .ipipDomestic }
+        return webRTCFindings(o, https: https, tunnelOn: tunnelOn) + dnsFindings(o, https: https, tunnelOn: tunnelOn)
+            + ipv6Findings(o, tunnelOn: tunnelOn) + splitRoutingFindings(o, https: https)
+    }
+
+    static func verdict(_ checks: [LeakFinding], tunnelOn: Bool) -> LeakVerdict {
+        if checks.contains(where: { $0.severity == .warning }) { return .anomaly }
+        guard tunnelOn else { return .notApplicable }
+        let allClear = requiredChecks.allSatisfy { kind in
+            let mine = checks.filter { $0.kind == kind }
+            return mine.contains { $0.severity == .clear } && !mine.contains { $0.severity == .inconclusive }
+        }
+        return allClear ? .clear : .inconclusive
+    }
+
+    private static func checkName(_ kind: LeakFinding.Kind) -> String {
+        switch kind {
+        case .webRTC: "UDP / WebRTC"
+        case .dns: "DNS"
+        case .ipv6: "IPv6"
+        case .splitRouting: "分流"
+        case .summary: "结论"
+        }
     }
 
     /// "203.0.113.5（JP AS64500 Example）" when the geo lookup returned something.
@@ -147,7 +198,11 @@ public enum LeakAnalysis {
             return !httpsIPs.contains(ip)
         }.sorted()
 
-        if !unexpected.isEmpty {
+        let comparable = udp.filter { ip in IPAddressText.family(ip).map { httpsFamilies.contains($0) } ?? false }
+        if httpsIPs.isEmpty {
+            out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
+                                   detail: "没有取到网页（HTTPS）出口，无法比较 UDP 是否走了别的出口。"))
+        } else if !unexpected.isEmpty {
             let seen = "通过 UDP（STUN / WebRTC）看到的地址：" + describe(unexpected, o)
             let web = "，网页（HTTPS）看到的是：" + describe(httpsIPs.sorted(), o)
             let meaning = tunnelOn
@@ -156,12 +211,16 @@ public enum LeakAnalysis {
             out.append(LeakFinding(kind: .webRTC, severity: tunnelOn ? .warning : .info,
                                    title: tunnelOn ? "WebRTC / UDP 可能泄漏真实 IP" : "UDP 出口与网页出口不同",
                                    detail: seen + web + meaning))
+        } else if !comparable.isEmpty {
+            out.append(LeakFinding(kind: .webRTC, severity: .clear, title: "WebRTC / UDP 未发现异常",
+                                   detail: "UDP 看到的地址与网页出口一致：" + describe(comparable.sorted(), o) + "。"))
         } else if !udp.isEmpty {
-            out.append(LeakFinding(kind: .webRTC, severity: .ok, title: "WebRTC / UDP 未发现泄漏",
-                                   detail: "UDP 看到的地址与网页出口一致：" + describe(udp.sorted(), o) + "。"))
+            out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
+                                   detail: "UDP 只取到与网页出口不同地址族的地址（" + describe(udp.sorted(), o)
+                                    + "），两者无法比较。"))
         } else {
-            out.append(LeakFinding(kind: .webRTC, severity: .ok, title: "WebRTC / UDP 没有取到公网地址",
-                                   detail: "STUN 没有回应，网页里的 WebRTC 也没有给出公网地址（UDP 被拦截时也是这样），不会通过这条路暴露地址。"))
+            out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
+                                   detail: "STUN 没有回应，网页里的 WebRTC 也没有给出公网地址。可能是 UDP 被拦截，也可能是探测超时或失败，无法判断 UDP 是否绕过。"))
         }
         let exposesLAN = candidates.contains { $0.kind == .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) }
         if exposesLAN {
@@ -174,33 +233,55 @@ public enum LeakAnalysis {
     private static func dnsFindings(_ o: LeakObservations, https: [EgressObservation], tunnelOn: Bool) -> [LeakFinding] {
         let resolvers: [String] = Set(o.dns.values.compactMap { $0?.resolver }).sorted()
         guard !resolvers.isEmpty else {
-            return [LeakFinding(kind: .dns, severity: .info, title: "没有取到 DNS 解析器",
-                                detail: "检测用的域名没有解析成功，可能是网络拦截了这个查询。")]
+            return [LeakFinding(kind: .dns, severity: .inconclusive, title: "DNS：证据不足",
+                                detail: "检测用的域名没有解析成功（可能被网络拦截，也可能超时），没有取到 DNS 解析器，无法判断。")]
+        }
+        guard tunnelOn else {
+            return [LeakFinding(kind: .dns, severity: .info, title: "DNS 解析器", detail: describe(resolvers, o) + "。")]
         }
         var exitCountries = Set<String>()
         for observation in https {
             if let code = o.geo[observation.ip]?.countryCode ?? observation.country { exitCountries.insert(code.uppercased()) }
         }
         var resolverCountries = Set<String>()
+        var unknown: [String] = []
         for resolver in resolvers {
-            if let code = o.geo[resolver]?.countryCode { resolverCountries.insert(code.uppercased()) }
+            if let code = o.geo[resolver]?.countryCode { resolverCountries.insert(code.uppercased()) } else { unknown.append(resolver) }
         }
         let elsewhere = resolverCountries.subtracting(exitCountries).sorted()
-        if tunnelOn, !exitCountries.isEmpty, !elsewhere.isEmpty {
+        if !exitCountries.isEmpty, !elsewhere.isEmpty {
             let detail = "DNS 解析器在 " + elsewhere.joined(separator: "、") + "，网页出口在 "
                 + exitCountries.sorted().joined(separator: "、") + "。解析器：" + describe(resolvers, o)
                 + "。域名查询可能没有走 VPN / 代理，本地网络可能看到你访问了哪些网站。"
             return [LeakFinding(kind: .dns, severity: .warning, title: "DNS 可能泄漏", detail: detail)]
         }
-        let suffix = tunnelOn && !resolverCountries.isEmpty ? "，与网页出口在同一地区。" : "。"
-        return [LeakFinding(kind: .dns, severity: .ok, title: "DNS 解析器", detail: describe(resolvers, o) + suffix)]
+        guard !exitCountries.isEmpty, unknown.isEmpty else {
+            return [LeakFinding(kind: .dns, severity: .inconclusive, title: "DNS：证据不足",
+                                detail: "解析器：" + describe(resolvers, o) + "。缺少解析器或网页出口的地区信息，无法比较。")]
+        }
+        return [LeakFinding(kind: .dns, severity: .clear, title: "DNS 未发现异常",
+                            detail: describe(resolvers, o) + "，与网页出口在同一地区。")]
     }
 
     private static func ipv6Findings(_ o: LeakObservations, tunnelOn: Bool) -> [LeakFinding] {
-        guard tunnelOn, let v6 = o.egress[.cloudflareIPv6] ?? nil, IPAddressText.family(v6.ip) == .v6 else { return [] }
+        guard tunnelOn else { return [] }
+        func lacking(_ reason: String) -> [LeakFinding] {
+            [LeakFinding(kind: .ipv6, severity: .inconclusive, title: "IPv6：证据不足", detail: reason)]
+        }
+        guard let v6 = o.egress[.cloudflareIPv6] ?? nil, IPAddressText.family(v6.ip) == .v6 else {
+            return lacking("没有取到 IPv6 出口（网络没有 IPv6、被 VPN 拦截，或探测失败都会这样），没有检查 IPv6 是否绕过。")
+        }
         let v4Observation = (o.egress[.cloudflareIPv4] ?? nil) ?? (o.egress[.cloudflareDefault] ?? nil)
-        guard let v4 = v4Observation, IPAddressText.family(v4.ip) == .v4,
-              let asn6 = o.geo[v6.ip]?.asn, let asn4 = o.geo[v4.ip]?.asn, asn6 != asn4 else { return [] }
+        guard let v4 = v4Observation, IPAddressText.family(v4.ip) == .v4 else {
+            return lacking("没有取到 IPv4 出口，无法与 IPv6 出口比较。")
+        }
+        guard let asn6 = o.geo[v6.ip]?.asn, let asn4 = o.geo[v4.ip]?.asn else {
+            return lacking("缺少 IPv6 或 IPv4 出口的网络归属（ASN），无法比较。")
+        }
+        guard asn6 != asn4 else {
+            return [LeakFinding(kind: .ipv6, severity: .clear, title: "IPv6 未发现异常",
+                                detail: "IPv6 出口 " + describe(v6.ip, o) + " 与 IPv4 出口 " + describe(v4.ip, o) + " 属于同一网络。")]
+        }
         let detail = "IPv6 出口 " + describe(v6.ip, o) + " 与 IPv4 出口 " + describe(v4.ip, o)
             + " 属于不同网络，IPv6 流量可能没有经过 VPN / 代理。"
         return [LeakFinding(kind: .ipv6, severity: .warning, title: "IPv6 可能绕过 VPN / 代理", detail: detail)]
