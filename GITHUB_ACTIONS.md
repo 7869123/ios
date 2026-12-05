@@ -59,8 +59,6 @@ swift test --package-path Packages/AIUtilityMedia
 | 手动 workflow_dispatch，`build_apple` | core-linux → apple → app（编译、Archive、未签名 IPA；不截图） | **合并 PR 前必须跑一次并通过** |
 | 手动，`build_poc` | core-linux → poc-sdk（xcode-27） | 仅在 PoC 源码或其 CI 变更时需要 |
 | 手动，`publish_previews`（配合 `build_apple`） | app 末尾截图并提交缩小的图到 `validation/ui-preview/`；`screenshot_set=all` 替换全部预览（包括最新页面），`new` 只替换最新几页、保留其余 | 该 job 为此拥有 `contents: write`；按设备 × 页面清单逐项核对，**缺任何一张或尺寸不对就让 job 失败、一张都不提交、不删旧预览**（见下文「截图清单与预览提交」） |
-
-截图步骤时限 45 分钟、app 任务时限 75 分钟（2026-12-05 起；此前 25 / 45 分钟，运行 47495627176 截到 57 / 61 张时超时）。
 | 手动，`diagnostics` | diagnostics（macOS，`scripts/ci_diagnostics.sh`） | 真机前诊断：Vision 语言组合、超高图、带方向图片的框选、PNG 文本块、HEIC、GIF 内存、Keychain。每项单独进程、限时，卡住时附 `sample` 调用栈；只输出 DIAG 结论，不因结论失败 |
 | 手动，`live_checks` | live-checks（macOS） | 只读访问真实公开站点（元数据和 HEAD，不下载、不用 Key）；另跑 `AIUtilityNetwork` 的 `LiveNetworkChecks`（Cloudflare trace / 1 MB 下载 / 100 KB 上传、ip.sb、IPIP、两个 STUN、三条 Akamai DNS TXT、信通院控制面的出口定位与节点列表（不申请会话、不测速），报告不写地址）；站点拒绝本机房地址或 UDP 被拦记为 unavailable，不算通过 |
 | 每次 core-linux 与 apple | 也编译并测试 `Packages/AIUtilityNetwork`（apple 另做模拟器 / 真机 SDK 编译） | 2026-11-21 起 |
@@ -72,6 +70,8 @@ swift test --package-path Packages/AIUtilityMedia
 打开仓库 **Actions → Swift validation**，核对目标分支和源 SHA。工程审查在 `codex/poc-engineering-audit` 同时勾选 build_apple/build_poc，保持 publish_previews=false，避免向 Claude 分支写入截图。不要触发或取消他人的运行。PR 与手动运行使用不同 ref，不能假定它们会互相取消。
 
 ### 截图清单与预览提交（2026-12-05 起）
+
+截图步骤时限 45 分钟、app 任务时限 75 分钟（2026-12-05 起；此前 25 / 45 分钟，运行 47495627176 截到 57 / 61 张时超时）。
 
 截图由 `scripts/app_screenshots.sh` 在 app job 末尾生成：手动 `publish_previews`，以及每次 push 到 main（只截图、不提交预览）。
 
