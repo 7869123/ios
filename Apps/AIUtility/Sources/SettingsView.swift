@@ -154,7 +154,7 @@ import AIUtilityCore
         perform {
             try await app.services.configurations.saveKey(provider: selected, key: APIKey(suppliedKey), models: bindings)
             candidateKey = ""; hasSavedKey = true; savedModels = bindings
-            Task { await app.recheckKey(selected) }
+            app.keyConfigurationChanged(selected)
             return "已验证并保存共享 Key 和两个模型绑定。"
         }
     }
@@ -163,7 +163,7 @@ import AIUtilityCore
         perform {
             try await app.services.configurations.removeKey(provider: selected)
             hasSavedKey = false; savedModels = [:]; screenshotModel = ""; subtitleModel = ""; catalogue = []
-            Task { await app.recheckKey(selected) }
+            app.keyRemoved(selected)
             return "已删除 \(selected.title) 的 Key 和模型绑定。"
         }
     }
@@ -172,7 +172,7 @@ import AIUtilityCore
         perform {
             try await app.services.configurations.switchModel(provider: selected, feature: feature, model: model)
             savedModels[feature] = model
-            Task { await app.recheckKey(selected) }
+            app.keyConfigurationChanged(selected)
             return "已验证并切换模型，继续使用已有共享 Key。"
         }
     }

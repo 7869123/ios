@@ -104,8 +104,12 @@ extension AIUtilityApp {
     /// Page state that must survive a page being rebuilt (sidebar switch, size-class change).
     @Published var screenshot = LoadedScreenshot()
     @Published var translationOutput: [TranslationFeature: String] = [:]
+    /// Source text of each shown translation and how the latest attempt ended (see TranslationPanel).
+    @Published var translationOutputState: [TranslationFeature: TranslationOutputState] = [:]
     /// Per-provider Key status, refreshed on every cold start (see KeyHealth.swift).
     @Published var keyStatus: [ProviderID: KeyStatus] = [:]
+    /// Per-provider configuration version for Key checks; stale results are dropped (see KeyHealth.swift).
+    var keyChecks = KeyCheckTracker()
     @Published var screenshotProvider: ProviderID {
         didSet { UserDefaults.standard.set(screenshotProvider.rawValue, forKey: "screenshotProvider") }
     }

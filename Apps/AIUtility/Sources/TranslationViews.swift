@@ -237,6 +237,14 @@ import AIUtilityAppleServices
     }
 }
 
+/// What the shown translation was made from, and how the latest attempt after it ended. A translation is replaced
+/// only by a successful one: after a failed or cancelled attempt the previous translation stays, labelled.
+struct TranslationOutputState: Equatable {
+    enum Interruption: Equatable { case failed, cancelled }
+    var source: String
+    var interruption: Interruption?
+}
+
 @MainActor struct TranslationPanel: View {
     @EnvironmentObject private var app: AppModel
     let feature: TranslationFeature
@@ -247,6 +255,26 @@ import AIUtilityAppleServices
     /// Kept in AppModel per feature so a rebuilt page still shows the last result.
     private var output: String {
         get { app.translationOutput[feature] ?? "" } nonmutating set { app.translationOutput[feature] = newValue }
+    }
+    private var outputState: TranslationOutputState? {
+        get { app.translationOutputState[feature] } nonmutating set { app.translationOutputState[feature] = newValue }
+    }
+    /// Labels for a shown translation that is not the result of the latest attempt or of the current text.
+    private var staleNotes: [String] {
+        guard !output.isEmpty else { return [] }
+        var notes: [String] = []
+        if translating {
+            notes.append("正在翻译；以下仍是上一次的译文，新译文成功后才会替换。")
+        } else if let interruption = outputState?.interruption {
+            switch interruption {
+            case .failed: notes.append("以下是上一次的译文；本次翻译失败。")
+            case .cancelled: notes.append("以下是上一次的译文；本次翻译已取消。")
+            }
+        }
+        if let source = outputState?.source, source != input {
+            notes.append("原文已改动，以下译文对应改动前的原文。")
+        }
+        return notes
     }
     @State private var status = "在设置中验证 Key 和模型后即可使用。"
     @State private var operation: Task<Void, Never>?
@@ -279,7 +307,13 @@ import AIUtilityAppleServices
                     Spacer()
                     Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = output }
                 }
+                let notes = staleNotes
+                ForEach(notes, id: \.self) { note in
+                    Label(note, systemImage: "clock.arrow.circlepath")
+                        .font(.footnote).foregroundStyle(UtilityTheme.ink)
+                }
                 Text(output).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(notes.isEmpty ? 1 : 0.8)
             }
         }
         .onDisappear { operation?.cancel() }
@@ -303,7 +337,7 @@ import AIUtilityAppleServices
     private func translate() {
         let text = input, selected = languages, selectedProvider = provider.wrappedValue, feature = feature
         translating = true
-        output = ""
+        // The previous translation stays until this one succeeds (see TranslationOutputState).
         status = "正在请求所选模型…"
         operation = Task {
             defer { translating = false; operation = nil }
@@ -317,8 +351,16 @@ import AIUtilityAppleServices
                     feature: feature, languages: selected, timeout: timeout)
                 try Task.checkCancellation()
                 output = result.text
+                outputState = TranslationOutputState(source: text, interruption: nil)
                 status = result.requestedAPI ? "已收到译文。" : "检测到原文已经是目标语言，没有调用模型，原样显示。"
-            } catch { status = Self.message(error) }
+            } catch {
+                status = Self.message(error)
+                // Keep the previous translation and mark it as not this attempt's result.
+                if !output.isEmpty, var state = outputState {
+                    state.interruption = AIUtilityError.sanitized(error) == .cancelled ? .cancelled : .failed
+                    outputState = state
+                }
+            }
         }
     }
 }

@@ -94,6 +94,7 @@ await pipeline.closeEventStreams() // 控制器销毁/丢弃本次订阅时关�
 - partial 只提交连续两次稳定的标点前缀/长度达到上限的段；稳定静默至少 1.2 秒且至少 8 字符才 flush；final 提交剩余文字。不按每个字符调用翻译。
 - 同一 utterance 的重复/过期事件及已提交前缀修订不重复发送；不跨新 utterance 粗暴删除真实重复台词。生产端需避免轮转重放同一音频。
 - 修正触及已提交前缀时，旧未提交尾句一并失效，不能再 flush；只接受之后带原已提交前缀的新尾句，final 结束该 utterance。已发布译文不被覆盖，不承诺恢复无法对齐的修正内容。该补修与新增回归已通过 Linux/macOS Core 测试。
+- 2026-12-05：若修正只改了已提交前缀的标点、大小写或个别词（忽略空白和标点、不区分大小写比较，差异不超过已提交内容字符的 1/4 且最多 48 处），把已确认分段边界映射到新文本：边界内不再发送，边界后的新句子照常经下一次一致的 partial、flush 或 final 发出；纯标点剩余不单独成段；改动更大的修正仍按上一条失效处理。本条尚未经 CI 编译/测试验证。
 - 默认段长 240、累计识别 4096 字符、待译 8 段；单 worker FIFO，溢出明确发 dropped 事件。可调策略有硬上限，不无限保留上下文。
 - `SubtitleEvent.translated` 含 session、ordinal、译文与耗时；failed 为安全错误枚举；dropped/stopped 独立。显示端仍应检查 session/ordinal，丢弃已退出会话事件。有界事件流可能丢掉过旧 UI 事件，不是字幕归档服务。
 - 模型/Key 事务提交会让 TranslationEngine 主动取消该供应商旧请求；输入文本/译文不写磁盘。已到供应商的请求仍可能计费。
@@ -196,3 +197,7 @@ bash scripts/ci_app.sh
 - `SubtitleSegmenter`：窗口已满而唯一的句末标点太靠前时在窗口处切分，不再一直等到静默或 final。
 - `AIUtilityServices`：DeepSeek 余额查询使用独立计数（600 次 / 0 token），不再占用翻译的 100 次会话请求。翻译预算语义未改（失败不返还、成功也不结算）；App 把每次启动的输出预留调到 524 288。
 - 新增测试：Bearer 与普通英文、Key 去空白、删除 Key、分段不卡住、OCR 四种语言、超高图缩小、短句与繁中检测。原有测试未删除或放宽。
+
+## Key 检测与配置版本
+
+- Core 新增公开类型 `KeyCheckTracker`（纯逻辑，无 I/O）：每家供应商一个配置版本，`configurationChanged(_:)` 在每次提交的保存、替换 Key、切换模型、删除后递增；`begin(_:)` 发起检测并取代同一家仍在进行的旧检测；`finish(_:)` 只接受同一家最新一次、且发起后配置版本未变的检测结果。App 的 Key 状态（首页胶囊、设置页「Key 状态」）用它丢弃过期结果，检测本身另外比对 `ConfigurationCoordinator.bindingRevision(provider:)` 前后是否一致。现有接口未改。
