@@ -88,7 +88,7 @@ public actor DownloadManager {
             if remaining.isEmpty { value.ownership.removeValue(forKey: key) }
             else { value.ownership[key] = Ownership(files: remaining, deleting: false) }
             if let index = value.tasks.firstIndex(where: { $0.id.rawValue.uuidString == key }) {
-                value.tasks[index].identity = nil
+                value.tasks[index].identity = nil; value.tasks[index].parts = nil; value.tasks[index].partTotal = nil
                 if remaining.isEmpty { value.tasks.remove(at: index) }
                 else { value.tasks[index].state = .deletionIncomplete(remainingFiles: remaining) }
             }
@@ -267,7 +267,10 @@ public actor DownloadManager {
         else { next.ownership[key] = Ownership(files: remaining, deleting: false) }
         if let index = next.tasks.firstIndex(where: { $0.id == id }) {
             if remaining.isEmpty { next.tasks.remove(at: index) }
-            else { next.tasks[index].identity = nil; next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining) }
+            else {
+                next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
+                next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining)
+            }
         }
         next.tasks.removeAll { if case .duplicate(let existing) = $0.state { existing == id } else { false } }
         do { try commit(next) }
@@ -403,12 +406,20 @@ public actor DownloadManager {
             broadcast()
         }
         let identity = StableDigest.hex(plans.map { Self.selectionKey(.variant(itemID: $0.itemID, variantID: $0.variant.id)) + Self.optionKey($0.effectiveOptions) }.joined(separator: "|"))
+        let units = Self.units(plans)
         guard let index = manifest.tasks.firstIndex(where: { $0.id == id }), isCurrent(id, attempt) else { throw MediaError.cancelled }
+        // Parts saved by an earlier attempt are kept while this resolution still contains them and their files are
+        // intact; everything else is downloaded (again). Files of dropped parts stay in the ownership list.
+        let keys = Set(units.map(\.key))
+        let kept = (manifest.tasks[index].parts ?? []).filter { part in
+            keys.contains(part.key) && part.files.allSatisfy { (try? env.files.locate($0)) != nil }
+        }
         var next = manifest
         next.tasks[index].identity = identity; next.tasks[index].source = plans.first?.itemID.source
         next.tasks[index].effectiveOptions = plans.first?.effectiveOptions
+        next.tasks[index].parts = kept; next.tasks[index].partTotal = units.count
         try commit(next)
-        if let other = manifest.tasks.first(where: { task in
+        if kept.isEmpty, let other = manifest.tasks.first(where: { task in
             guard task.id != id, task.identity == identity else { return false }
             if case .completed(let files) = task.state { return files.allSatisfy { (try? env.files.locate($0)) != nil } }
             return false
@@ -416,23 +427,32 @@ public actor DownloadManager {
             try setState(id, attempt, .duplicate(existing: other.id)); release(id); return
         }
         let staging = try env.files.staging(id, attempt: attempt)
-        var files: [DownloadedFile] = [], written: Int64 = 0
+        var saved: [String: [DownloadedFile]] = [:]
+        for part in kept { saved[part.key] = part.files }
+        var written: Int64 = kept.reduce(Int64(0)) { sum, part in sum + part.files.reduce(Int64(0)) { $0 + $1.bytes } }
         let components = plans.reduce(0) { $0 + $1.components.count }
-        guard components <= env.policy.maxOutputs else { throw MediaError.resourceLimitExceeded }
-        func stage(_ source: URL, ext: String, size: Int64, kind: MediaVariant.Kind) throws -> DownloadedFile {
+        guard components <= env.policy.maxOutputs, written <= env.policy.maxTaskBytes else { throw MediaError.resourceLimitExceeded }
+        // Each part is staged in its own folder, published to outputs/<task>/<folder>/ and committed on its own.
+        func stage(_ source: URL, in folder: URL, folderID: UUID, ext: String, size: Int64, kind: MediaVariant.Kind) throws -> DownloadedFile {
             let fileID = UUID(), name = fileID.uuidString + "." + ext
-            let stagedFile = staging.appendingPathComponent(name)
+            let stagedFile = folder.appendingPathComponent(name)
             try FileManager.default.moveItem(at: source, to: stagedFile)
             guard let inode = (try FileManager.default.attributesOfItem(atPath: stagedFile.path)[.systemFileNumber] as? NSNumber)?.uint64Value else {
                 throw MediaError.storageUnavailable
             }
             return DownloadedFile(id: fileID, fileName: name,
-                relativePath: "outputs/" + id.rawValue.uuidString + "/" + attempt.uuidString + "/" + name,
+                relativePath: "outputs/" + id.rawValue.uuidString + "/" + folderID.uuidString + "/" + name,
                 bytes: size, kind: kind, fileIdentity: inode)
         }
-        for plan in plans {
+        let pending = units.filter { saved[$0.key] == nil }
+        for (position, unit) in pending.enumerated() {
+            let plan = unit.plan
+            let folderID = UUID()
+            let folder = staging.appendingPathComponent(folderID.uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            var files: [DownloadedFile] = []
             var archives: [(url: URL, size: Int64)] = []
-            for component in plan.components {
+            for component in unit.components {
                 try Task.checkCancellation()
                 try env.files.checkSpace(env.policy.minimumFreeBytes + Self.expectedBytes(plan.variant, policy: env.policy))
                 try setState(id, attempt, .running(DownloadProgress(attemptID: attempt, phase: .transfer, bytesWritten: written, totalBytes: nil)))
@@ -448,45 +468,90 @@ public actor DownloadManager {
                 written += size
                 guard written <= env.policy.maxTaskBytes else { throw MediaError.resourceLimitExceeded }
                 if plan.assembly == .passthrough {
-                    files.append(try stage(part, ext: plan.variant.fileExtension, size: size, kind: plan.variant.kind))
+                    files.append(try stage(part, in: folder, folderID: folderID, ext: plan.variant.fileExtension, size: size, kind: plan.variant.kind))
                 } else {
                     archives.append((part, size))
                 }
             }
-            guard plan.assembly != .passthrough else { continue }
-            guard let assembler = env.assembler else { throw MediaError.unsupportedPlatform }
-            try setState(id, attempt, .processing(DownloadProgress(attemptID: attempt, phase: .processing, bytesWritten: written, totalBytes: nil)))
-            let workspace = staging.appendingPathComponent("assembly-" + UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
-            let job = AssemblyJob(assembly: plan.assembly, inputs: archives.map { $0.url }, ugoiraFrames: plan.ugoiraFrames,
-                                  outputDirectory: workspace, maxOutputBytes: min(env.policy.maxFileBytes, env.policy.maxTaskBytes - written))
-            let output = try await assembler.assemble(job)
-            try Task.checkCancellation()
-            guard output.file.deletingLastPathComponent().standardizedFileURL.path == workspace.standardizedFileURL.path,
-                  MediaVariant.extensions.contains(output.fileExtension) else { throw MediaError.integrityMismatch }
-            try SandboxFiles.noLinks(output.file)
-            let size = (try FileManager.default.attributesOfItem(atPath: output.file.path)[.size] as? NSNumber)?.int64Value ?? 0
-            guard size > 0, size <= env.policy.maxFileBytes else { throw MediaError.resourceLimitExceeded }
-            written += size
-            guard written <= env.policy.maxTaskBytes else { throw MediaError.resourceLimitExceeded }
-            files.append(try stage(output.file, ext: output.fileExtension, size: size, kind: plan.variant.kind))
-            if case .ugoiraToGIF(keepOriginalArchive: true) = plan.assembly {
-                for archive in archives { files.append(try stage(archive.url, ext: "zip", size: archive.size, kind: .ugoira)) }
-            } else {
-                for archive in archives { try? FileManager.default.removeItem(at: archive.url) }
+            if plan.assembly != .passthrough {
+                // Assembly (Ugoira → GIF) needs every frame archive of the work, so it is one part and runs only
+                // after all of its components were downloaded in this attempt.
+                guard let assembler = env.assembler else { throw MediaError.unsupportedPlatform }
+                try setState(id, attempt, .processing(DownloadProgress(attemptID: attempt, phase: .processing, bytesWritten: written, totalBytes: nil)))
+                let workspace = staging.appendingPathComponent("assembly-" + UUID().uuidString, isDirectory: true)
+                try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
+                let job = AssemblyJob(assembly: plan.assembly, inputs: archives.map { $0.url }, ugoiraFrames: plan.ugoiraFrames,
+                                      outputDirectory: workspace, maxOutputBytes: min(env.policy.maxFileBytes, env.policy.maxTaskBytes - written))
+                let output = try await assembler.assemble(job)
+                try Task.checkCancellation()
+                guard output.file.deletingLastPathComponent().standardizedFileURL.path == workspace.standardizedFileURL.path,
+                      MediaVariant.extensions.contains(output.fileExtension) else { throw MediaError.integrityMismatch }
+                try SandboxFiles.noLinks(output.file)
+                let size = (try FileManager.default.attributesOfItem(atPath: output.file.path)[.size] as? NSNumber)?.int64Value ?? 0
+                guard size > 0, size <= env.policy.maxFileBytes else { throw MediaError.resourceLimitExceeded }
+                written += size
+                guard written <= env.policy.maxTaskBytes else { throw MediaError.resourceLimitExceeded }
+                files.append(try stage(output.file, in: folder, folderID: folderID, ext: output.fileExtension, size: size, kind: plan.variant.kind))
+                if case .ugoiraToGIF(keepOriginalArchive: true) = plan.assembly {
+                    for archive in archives {
+                        files.append(try stage(archive.url, in: folder, folderID: folderID, ext: "zip", size: archive.size, kind: .ugoira))
+                    }
+                } else {
+                    for archive in archives { try? FileManager.default.removeItem(at: archive.url) }
+                }
+                try? FileManager.default.removeItem(at: workspace)
             }
-            try? FileManager.default.removeItem(at: workspace)
+            try Task.checkCancellation()
+            guard isCurrent(id, attempt), let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { throw MediaError.cancelled }
+            // No await between the final cancellation check, journal, folder publication and metadata commit. The last
+            // part commits together with completion (committing → completed), exactly like a single-file task.
+            let last = position == pending.count - 1
+            next = manifest; next.tasks[index].journal = files
+            if last { next.tasks[index].state = .committing }
+            try commit(next); if last { broadcast() }
+            try env.files.publish(folder, files: files)
+            saved[unit.key] = files
+            next = manifest; next.tasks[index].journal = nil
+            next.tasks[index].parts = units.compactMap { other in saved[other.key].map { StoredPart(key: other.key, files: $0) } }
+            let owner = id.rawValue.uuidString
+            next.ownership[owner] = Ownership(files: (next.ownership[owner]?.files ?? []) + files, deleting: false)
+            if last { next.tasks[index].state = .completed(files: units.flatMap { saved[$0.key] ?? [] }) }
+            try commit(next); broadcast()
         }
-        try Task.checkCancellation()
-        guard isCurrent(id, attempt), let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { throw MediaError.cancelled }
-        // No await between the final cancellation check, journal, directory publication and metadata commit.
-        next = manifest; next.tasks[index].state = .committing; next.tasks[index].journal = files
-        try commit(next); broadcast()
-        try env.files.publish(staging, files: files)
-        next = manifest; next.tasks[index].state = .completed(files: files); next.tasks[index].journal = nil
-        let retained = next.ownership[id.rawValue.uuidString]?.files ?? []
-        next.ownership[id.rawValue.uuidString] = Ownership(files: retained + files, deleting: false)
-        try commit(next); broadcast(); inputs.removeValue(forKey: id); release(id)
+        if pending.isEmpty {
+            // Every part was already saved (only reachable through a retry): completion needs no new files.
+            guard isCurrent(id, attempt), let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { throw MediaError.cancelled }
+            next = manifest; next.tasks[index].state = .completed(files: units.flatMap { saved[$0.key] ?? [] })
+            try commit(next); broadcast()
+        }
+        // Part folders were moved out; only the emptied attempt folder is left in Caches.
+        try? env.files.cleanup(id, attempt: attempt)
+        inputs.removeValue(forKey: id); release(id)
+    }
+    /// Saved/retried unit of a task. Passthrough plans give one part per component (one file each); an assembled plan
+    /// (Ugoira) is a single part, because the GIF needs all of its frame archives.
+    private struct TransferUnit {
+        let key: String
+        let plan: MediaTransferPlan
+        let components: [MediaComponent]
+    }
+    private static func units(_ plans: [MediaTransferPlan]) -> [TransferUnit] {
+        var units: [TransferUnit] = [], seen: [String: Int] = [:]
+        for plan in plans {
+            let base = selectionKey(.variant(itemID: plan.itemID, variantID: plan.variant.id)) + optionKey(plan.effectiveOptions)
+            var groups: [(suffix: String, components: [MediaComponent])] = []
+            if plan.assembly == .passthrough {
+                for component in plan.components { groups.append((suffix: "component:" + component.id, components: [component])) }
+            } else {
+                groups.append((suffix: "assembled", components: plan.components))
+            }
+            for group in groups {
+                let raw = base + ":" + group.suffix
+                let occurrence = seen[raw, default: 0]; seen[raw] = occurrence + 1
+                units.append(TransferUnit(key: StableDigest.hex(raw + ":" + String(occurrence)), plan: plan, components: group.components))
+            }
+        }
+        return units
     }
     /// Space to require before a transfer. Sites rarely state image sizes; assuming the 1 GiB file cap for every
     /// picture made X/Pixiv images fail with "storage full" on devices with about 1.1 GB free. Unknown images and

@@ -97,7 +97,7 @@ import AIUtilityMediaApple
                 // Same link as a failed, cancelled or interrupted task (e.g. after a restart, when links are
                 // no longer in memory): the link is supplied again, so start that task over.
                 try await manager.retry(receipt.id)
-                notice = "已重新开始之前的同一个任务。"
+                notice = "已重新开始之前的同一个任务；已保存的文件不会重复下载。"
             }
             return true
         } catch { lastError = error; return false }

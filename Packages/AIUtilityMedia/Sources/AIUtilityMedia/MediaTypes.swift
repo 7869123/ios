@@ -251,6 +251,18 @@ public enum DownloadState: Codable, Sendable, Equatable {
         switch self { case .completed(let files), .deletionIncomplete(let files): files; default: [] }
     }
 }
+/// Per-part record of a task that resolves to several outputs (Pixiv pages, X images and videos; a Bilibili link is
+/// one part). Each part is saved on its own as soon as it is downloaded, so it survives a later failure, cancellation
+/// or restart; a retry downloads only the missing parts. A part is one output file, or for Pixiv Ugoira the GIF (plus the kept archive),
+/// which is assembled only once every frame archive of that work has been downloaded in one attempt.
+public struct DownloadParts: Codable, Sendable, Equatable {
+    /// Parts already saved for good.
+    public let completed: Int
+    /// Parts in the task's latest resolution; nil before the link was resolved.
+    public let total: Int?
+    /// Files of the saved parts, in part order. Exportable through `fileURL(for:)` whatever the task's state.
+    public let files: [DownloadedFile]
+}
 public struct DownloadSnapshot: Codable, Sendable, Equatable, Identifiable {
     /// Shown until a task's link has been resolved in this run. Real titles are memory-only (never on disk), so
     /// after a restart finished tasks show this again.
@@ -264,6 +276,8 @@ public struct DownloadSnapshot: Codable, Sendable, Equatable, Identifiable {
     public let createdAt: Date
     public let updatedAt: Date
     public let effectiveOptions: SiteOptions?
+    /// Saved parts and how many the task has (2026-12-05); nil when nothing is known yet (or for older records).
+    public let parts: DownloadParts?
 }
 public struct DownloadQueueSnapshot: Sendable, Equatable {
     public let revision: UInt64
@@ -279,6 +293,8 @@ public struct DownloadRecord: Codable, Sendable, Equatable, Identifiable {
     public let effectiveOptions: SiteOptions?
     public let createdAt: Date
     public let updatedAt: Date
+    /// Same as `DownloadSnapshot.parts` (2026-12-05).
+    public let parts: DownloadParts?
 }
 public struct EnqueueReceipt: Sendable, Equatable {
     public enum Disposition: Sendable, Equatable { case created, alreadyQueued, alreadyCompleted, retryRequired }

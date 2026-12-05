@@ -14,14 +14,30 @@ struct StoredTask: Codable, Sendable {
     let createdAt: Date
     var updatedAt: Date
     var journal: [DownloadedFile]?
+    /// Parts saved so far, each committed on its own (2026-12-05). Absent in older manifests, which read as none.
+    var parts: [StoredPart]? = nil
+    /// Number of parts in the latest resolution; absent until resolved and in older manifests.
+    var partTotal: Int? = nil
+    var partSummary: DownloadParts? {
+        let saved = parts ?? []
+        guard !saved.isEmpty || partTotal != nil else { return nil }
+        return DownloadParts(completed: saved.count, total: partTotal, files: saved.flatMap(\.files))
+    }
     func snapshot(revision: UInt64, title: String?) -> DownloadSnapshot {
         DownloadSnapshot(id: id, source: source, title: title ?? DownloadSnapshot.genericTitle, state: state, attemptID: attemptID,
-                         revision: revision, createdAt: createdAt, updatedAt: updatedAt, effectiveOptions: effectiveOptions)
+                         revision: revision, createdAt: createdAt, updatedAt: updatedAt, effectiveOptions: effectiveOptions,
+                         parts: partSummary)
     }
     var record: DownloadRecord {
         DownloadRecord(id: id, source: source, state: state, attemptID: attemptID, effectiveOptions: effectiveOptions,
-                       createdAt: createdAt, updatedAt: updatedAt)
+                       createdAt: createdAt, updatedAt: updatedAt, parts: partSummary)
     }
+}
+/// One saved part of a task: its files are published under `outputs/<task>/<part folder>/` and listed in the task's
+/// ownership. `key` is a digest of item, variant, effective options and component (no link, title or site ID in clear).
+struct StoredPart: Codable, Sendable, Equatable {
+    let key: String
+    let files: [DownloadedFile]
 }
 struct Ownership: Codable, Sendable {
     var files: [DownloadedFile]

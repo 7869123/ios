@@ -130,7 +130,7 @@ struct MediaTool: Identifiable {
                     if busy { ProgressView() }
                 }
                 Toggle("Pixiv 动图同时保留原始帧压缩包", isOn: $keepArchive).font(.subheadline)
-                Text("B站：公开 MP4（通常 ≤720P），多 P 用 ?p= 指定一集。X：图片原图与视频。Pixiv：原图；动图在本机转成 GIF，每帧时长按 GIF 精度（10 毫秒）对齐，短于 20 毫秒的帧按 20 毫秒播放。可以直接粘贴 App 分享出来的整段文字。下载时请留在 AIUtility 里：切到其他 App 约半分钟后传输会中断，需要重试。")
+                Text("B站：公开 MP4（通常 ≤720P），多 P 用 ?p= 指定一集。X：图片原图与视频。Pixiv：原图；动图在本机转成 GIF，每帧时长按 GIF 精度（10 毫秒）对齐，短于 20 毫秒的帧按 20 毫秒播放。可以直接粘贴 App 分享出来的整段文字。多图或多页的链接逐个文件保存：中途失败、取消或中断时，已完成的文件仍可导出，重试只下载未完成的。下载时请留在 AIUtility 里：切到其他 App 约半分钟后传输会中断，需要重试。")
                     .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
                 if let error = media.lastError ?? media.startupError {
                     Label(error.userMessage, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(UtilityTheme.danger)
@@ -158,7 +158,7 @@ struct MediaTool: Identifiable {
                             Button("只清空记录，保留已下载的文件") { Task { await media.clearHistory(deletingFiles: false) } }
                             Button("取消", role: .cancel) {}
                         } message: {
-                            Text("失败、已取消和已中断的记录会被移除，正在进行和排队的任务不受影响。保留的已下载任务仍可导出或单独删除。")
+                            Text("失败、已取消和已中断的记录会被移除，正在进行和排队的任务不受影响。保留的已下载任务（包括只完成了部分文件的任务）仍可导出或单独删除。")
                         }
                 }
                 let tasks = (media.snapshot?.tasks ?? []).sorted { $0.createdAt > $1.createdAt }
@@ -186,7 +186,43 @@ struct MediaTool: Identifiable {
                 actions(task)
             }
             .font(.caption)
+            if let note = Self.partText(task) {
+                // Multi-file task: saved parts stay exportable when the task failed, was cancelled or interrupted.
+                HStack(spacing: 8) {
+                    Text(note).font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                    Spacer()
+                    partialActions(task)
+                }
+                .font(.caption)
+            }
             Divider()
+        }
+    }
+
+    @ViewBuilder private func partialActions(_ task: DownloadSnapshot) -> some View {
+        switch task.state {
+        case .failed, .cancelled, .interrupted:
+            if let saved = task.parts?.files, !saved.isEmpty {
+                exportButtons(saved, title: task.title, partial: true)
+                Button("删除文件", role: .destructive) { Task { await media.delete(task.id) } }
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    /// Pictures and videos share in one sheet (all pages / images). A kept Ugoira zip gets its own button: mixed
+    /// with a GIF, the share sheet may drop "Save Image", since a zip cannot go to Photos.
+    @ViewBuilder private func exportButtons(_ files: [DownloadedFile], title: String, partial: Bool) -> some View {
+        let pictures = files.filter { !$0.fileName.lowercased().hasSuffix(".zip") }
+        let archives = files.filter { $0.fileName.lowercased().hasSuffix(".zip") }
+        if !pictures.isEmpty {
+            Button(partial ? "导出已完成" : archives.isEmpty ? (pictures.count > 1 ? "全部导出" : "导出") : "导出 GIF") {
+                Task { await export(pictures, title: title) }
+            }
+        }
+        if !archives.isEmpty {
+            Button(partial ? "导出已完成压缩包" : "导出压缩包") { Task { await export(archives, title: title) } }
         }
     }
 
@@ -197,18 +233,7 @@ struct MediaTool: Identifiable {
         case .failed, .cancelled, .interrupted:
             Button("重试") { Task { await media.retry(task.id) } }
         case .completed(let files):
-            // Pictures and videos share in one sheet (all pages / images). A kept Ugoira zip gets its own button: mixed
-            // with a GIF, the share sheet may drop "Save Image", since a zip cannot go to Photos.
-            let pictures = files.filter { !$0.fileName.lowercased().hasSuffix(".zip") }
-            let archives = files.filter { $0.fileName.lowercased().hasSuffix(".zip") }
-            if !pictures.isEmpty {
-                Button(archives.isEmpty ? (pictures.count > 1 ? "全部导出" : "导出") : "导出 GIF") {
-                    Task { await export(pictures, title: task.title) }
-                }
-            }
-            if !archives.isEmpty {
-                Button("导出压缩包") { Task { await export(archives, title: task.title) } }
-            }
+            exportButtons(files, title: task.title, partial: false)
             Button("删除文件", role: .destructive) { Task { await media.delete(task.id) } }
         case .deletionIncomplete(let files):
             if !files.isEmpty { Button("导出剩余") { Task { await export(files, title: task.title) } } }
@@ -228,6 +253,19 @@ struct MediaTool: Identifiable {
         guard task.title == DownloadSnapshot.genericTitle else { return task.title }
         let added = task.createdAt.formatted(date: .abbreviated, time: .shortened)
         return "\(task.source.map(sourceName) ?? "链接") · \(added) 添加"
+    }
+
+    /// "已完成 N / M 个文件" for a task with several parts while it is unfinished; nil for single-file tasks and for
+    /// finished rows (completed rows list their files in the state text).
+    static func partText(_ task: DownloadSnapshot) -> String? {
+        guard let parts = task.parts, let total = parts.total, total > 1 else { return nil }
+        let count = "已完成 \(parts.completed) / \(total) 个文件"
+        switch task.state {
+        case .completed, .duplicate, .deletionIncomplete: return nil
+        case .failed, .cancelled, .interrupted:
+            return parts.completed > 0 ? count + "，可先导出；重试只下载未完成的" : count
+        default: return count
+        }
     }
 
     static func sourceName(_ source: MediaSource) -> String {

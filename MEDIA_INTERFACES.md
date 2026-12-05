@@ -226,6 +226,7 @@ public enum DownloadState: Sendable, Equatable {
 | DownloadProgress | attemptID、phase、bytesWritten、totalBytes?、fraction?；整数非负，已知比例在 0...1，不使用 NaN/Infinity |
 | DownloadSnapshot | id、source?、安全展示标题、state、attemptID、状态序号 revision、创建/更新时间、已确定时的生效选项摘要；不含临时请求或凭据，不相关选项不改变状态。标题在本次运行解析后为站点标题（直链为文件名，多项时注明项数），只在内存中；未解析或重启后为 `DownloadSnapshot.genericTitle`（2026-11-14 新增公开常量） |
 | DownloadQueueSnapshot | revision、按实际顺序排列的 tasks、activeID?、blockingError?；每次是完整快照，不是单一进度事件 |
+| DownloadParts | 2026-12-05 新增：completed（已保存的部分数）、total?（最近一次解析出的部分数，未解析为 nil）、files（已保存部分的文件，按部分顺序）。DownloadSnapshot 与 DownloadRecord 新增 `parts: DownloadParts?`（未解析且没有已保存部分、或旧记录为 nil）。一个"部分"是一个输出文件（Pixiv 每页、X 每张图/视频各一个；B站一个链接只下载一个分 P，即一个部分；全部分 P 仍不支持）；Pixiv Ugoira 的 GIF（及保留的原始压缩包）合为一个部分 |
 | DownloadedFile | 文件 ID、安全 fileName、沙盒相对位置、实际字节、媒体种类、可选 fileIdentity（实际下载的 inode 校验值）；Codable/Hashable。文件 URL 按需解析，不持久化绝对主目录 |
 | DownloadRecord | id、安全来源身份/展示信息、最终状态、attempt 摘要、生效选项摘要、输出引用及时间；Codable，不能含任何链接、Cookie、授权头或 resumeData |
 | EnqueueReceipt | id + disposition：created / alreadyQueued / alreadyCompleted / retryRequired。UI 据此提示，不能只返回 ID 隐藏重复情况 |
@@ -239,7 +240,8 @@ DownloadProgress 与 DownloadedFile 须符合 Equatable，保证 DownloadState �
 
 **进度口径：** 同一 attemptID、同一阶段内 bytesWritten 与已知 fraction 单调不减。
 估计大小不作分母；总长度不可信或未齐时 fraction=nil，UI 显示字节/活动状态。
-P1 每次自动/手动重试都从头开始并产生新 attemptID；断开前字节不拼接到新尝试。
+P1 每次自动/手动重试都产生新 attemptID；断开前字节不拼接到新尝试（单个文件仍从头传输，不续传）。
+2026-12-05 起多文件任务逐部分保存：已提交的部分在之后的自动或手动重试中保留，不重新下载，只下载未完成的部分。
 P1b 经单独审核后才允许续传；服务器拒绝续传而需从头传输时也必须新建 attemptID，明确重置，不用高水位伪装已保留字节。
 手动重试也产生新 attemptID。下载字节完成仍不代表组装/提交完成，只有 completed 才是任务成功。
 因此“全生命周期百分比永不下降”不作承诺；此项口径需用户审核后冻结。
@@ -282,7 +284,7 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 | enqueue | actor 复制 selection/options、分配递增入队序号，顺序不按站点或方法返回快慢重排。排队信息持久化成功才回 created；失败不偷偷开始下载 |
 | enqueue(item,variant) | 同一条队列、同一活动槽，复制 options 并重新校验身份/变体，不信任外部构造的描述；不能绕过解析限流 |
 | cancel | 当前 actor turn 设置取消标志、发布 queued→cancelled 或 active→cancelling，并取消工作 Task，不等待网络 I/O 才更新 UI |
-| retry | 只允许 failed/cancelled/interrupted，或确认输出缺失的旧 completed；不允许活动任务或正在删除的任务重试。复用任务 ID、新 attemptID，加入队尾，重新解析临时地址；P1 始终从头下载 |
+| retry | 只允许 failed/cancelled/interrupted，或确认输出缺失的旧 completed；不允许活动任务或正在删除的任务重试。复用任务 ID、新 attemptID，加入队尾，重新解析临时地址。2026-12-05 起只下载未完成的部分：重新解析后仍存在、文件完好（存在且大小与 inode 一致）的已保存部分直接沿用；文件缺失或校验失败的部分重新下载。没有部分记录的旧任务（旧清单）仍全部重新下载。单个文件仍从头传输 |
 | retryCleanup | 仅重试已阻塞的清理，不重新解析或下载；失败继续报告 cleanupFailed 并保留阻塞状态 |
 | updates | 每次调用创建独立订阅，立即交付当前完整快照，之后广播；bufferingNewest(1) 合并高频进度。取消订阅不取消任务，结束订阅须移除观察者 |
 | history | 读取已提交的持久化记录，稳定排序；失败抛 storageUnavailable，不伪造空历史 |
@@ -319,10 +321,16 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 - 网络写入专用 .part，不对外发布；验证完成后进入 committing。进入该状态前同一 actor turn 最后检查取消并冻结提交。
   committing 以后取消返回 tooLate，等待真实提交结果；成功后 cancelled 不能逆转 completed。
 - 文件与历史不宣称操作系统跨文件原子事务。记录 prepared → 发布完整输出目录 → 提交历史；有提交日志供重启恢复。
+  2026-12-05 起按"部分"提交：每个部分在自己的暂存子目录里完成（Ugoira 需全部帧压缩包在同一次尝试内下载完成后才组装），
+  写 journal → 发布到 `outputs/<任务>/<部分目录>/` → 在同一次清单写入中记录该部分（`StoredTask.parts`）并加入文件归属、清除 journal。
+  最后一个部分与 completed 一起提交（committing → completed，与原单文件流程相同）；提交失败只回滚 journal 中的这一部分。
+  任务随后失败、取消或中断时，已提交的部分保留在文件归属中，可通过 `parts.files` + `fileURL(for:)` 导出，也可用 deleteFiles 删除。
+  清单新增可选字段 `parts`（部分键为物品/变体/生效选项/组件的摘要，不含链接或标题）与 `partTotal`，schemaVersion 仍为 1：
+  旧清单没有这两个字段时按"无已保存部分"读取；旧版本读取新清单会忽略它们。
   未提交的文件不可分享，崩溃后按日志清理或完成恢复，不把孤立 .part 标为 completed。
 - pending FIFO 与已提交历史保存在 Documents 专用目录；临时 .part 在 Caches，允许系统清理。
   P1 的 .part 仅供当前尝试暂存，不做同进程重试续接或跨重启恢复；确认旧写入停止后清理再开始新尝试。
-- 重启后所有未完成任务（运行中和仍在排队的）都变 interrupted：原始链接只在内存中，恢复后没有任何一项能自行开始（2026-11-14 起；此前排队项保持 queued，在下一次调度前一直显示「排队中」，被选中时才变 interrupted）。序号保留。用户重新提供链接（回执 retryRequired）并 retry 后入队尾，重新获取公开下载计划并从零下载，不自动重放请求；App 把这两步合并为一次「加入队列」。
+- 重启后所有未完成任务（运行中和仍在排队的）都变 interrupted：原始链接只在内存中，恢复后没有任何一项能自行开始（2026-11-14 起；此前排队项保持 queued，在下一次调度前一直显示「排队中」，被选中时才变 interrupted）。序号保留。用户重新提供链接（回执 retryRequired）并 retry 后入队尾，重新获取公开下载计划并下载未完成的部分（已保存部分见上，2026-12-05 起），不自动重放请求；App 把这两步合并为一次「加入队列」。中断任务的已保存部分在重启后仍可导出。
 - 已验证安全来源 ID 可持久化，完整签名链接/凭据和系统 opaque resumeData 不落历史。
   若直链无法保留无敏感信息的恢复地址，则报告需要重新提供链接，不能伪装可跨重启续传。
 
@@ -361,6 +369,7 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 DownloadPolicy 是 Sendable 不可变配置，建议初值：单活动槽 1（不可提升）、每来源最小间隔 2 秒、
 单请求/无数据超时 30 秒、单运行任务总时限 30 分钟、重定向最多 5 跳、最多自动重试 2 次（合计 3 次尝试）、
 元数据最多 4 MiB、单任务最多 64 个输出。文件字节/磁盘及解包上限必须有限并显式配置；这些不是已真机验证的性能值。
+单任务字节上限（maxTaskBytes）在重试时把已保存部分的文件字节计入（2026-12-05 起）；未保留的 Ugoira 原始压缩包字节在重试时不再计入。
 
 - 仅对明确瞬态网络错误、超时及允许的暂时性 HTTP 状态有限重试；建议状态为 429/503/504。
   退避 1、2 秒起并有封顶；Retry-After 与来源间隔取更保守值，超过总时限则停止并报告，不绕过限流。
