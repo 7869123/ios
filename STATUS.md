@@ -1,5 +1,10 @@
 # AIUtility 开发状态
 
+## 最新（Claude，2026-12-05）：泄漏检测按证据给结论（单独 PR，待 CI）
+
+- 审查第一批第 1 项（P1）。`LeakAnalysis` 的结论分为「发现异常 / 未发现异常 / 证据不足」，另有「未开 VPN / 代理，不判断泄漏」；新增公开类型 `LeakVerdict` 与 `LeakAnalysis.verdict(_:)`，`LeakFinding.Severity` 的 `.ok` 改为 `.clear` 并新增 `.inconclusive`。探测超时、失败或只有无法比较的结果时一律不显示绿色；VPN 开启不再算作通过的证据。界面图标与说明同步，旧的 `.ok` 测试改写，新增 5 项测试。规则见 NETWORK_TOOLS.md。
+- 验收：没有足够证据，界面绝不显示通过。尚未编译，未在真机验证。
+
 ## 最新（Claude，2026-11-22）：本地工具与截图识别的 4 处修正，build_apple 通过
 
 整理真机测试清单时从源码发现、按所有者要求修正（均未在真机验证）：

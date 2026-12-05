@@ -19,7 +19,8 @@ public enum NetworkReviewSamples {
         location: CAICTLocation(ip: "198.51.100.20", province: "示例省", city: "示例市", isp: "电信"),
         downloadPeakMbps: 941.9, uploadPeakMbps: 52.3)
 
-    /// VPN on, UDP leaking past it, rule-based split routing: shows a warning, information and OK rows together.
+    /// VPN on, UDP leaking past it, rule-based split routing, no IPv6 exit: shows anomaly, clear, information and
+    /// not-enough-evidence rows together.
     public static let leak = LeakObservations(
         tunnel: TunnelState(vpnInterfaces: ["utun4"], httpProxy: false),
         egress: [

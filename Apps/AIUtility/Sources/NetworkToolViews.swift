@@ -504,7 +504,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                 }
                 .accessibilityElement(children: .combine)
             }
-            Text("结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
+            Text("「未发现异常」只在开着 VPN / 代理、UDP、DNS、IPv6 三项都取到可比较的结果并且一致时出现；探测失败、超时或结果无法比较时显示「证据不足」。结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
                 .font(.caption2).foregroundStyle(UtilityTheme.inkSecondary)
         }
     }
@@ -598,16 +598,19 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
 
     private static func icon(_ severity: LeakFinding.Severity) -> String {
         switch severity {
-        case .ok: "checkmark.seal.fill"
+        case .clear: "checkmark.seal.fill"
         case .info: "info.circle.fill"
+        case .inconclusive: "questionmark.circle.fill"
         case .warning: "exclamationmark.triangle.fill"
         }
     }
 
     private static func color(_ severity: LeakFinding.Severity) -> Color {
         switch severity {
-        case .ok: UtilityTheme.brandStrong
-        case .info: UtilityTheme.poc
+        case .clear: UtilityTheme.brandStrong
+        case .info: UtilityTheme.inkSecondary
+        // Not enough evidence is never shown in the "passed" colour.
+        case .inconclusive: UtilityTheme.poc
         case .warning: UtilityTheme.danger
         }
     }
