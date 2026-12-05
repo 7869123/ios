@@ -1,64 +1,64 @@
-run=46148341700
-sha=44156afd3281bb7d158f5a08f8e6a1ae6a5a4159
+run=47499118563
+sha=e33e9fc31435780255d3ae168a564b1c272ebe68
 set=all
-ipad-mini-portrait-settings-translation=in-app
-ipad-mini-landscape-settings-translation=in-app
-ipad-mini-portrait-settings-provider=in-app
-ipad-mini-landscape-settings-provider=in-app
-ipad-mini-portrait-settings-cards=in-app
-ipad-mini-landscape-settings-cards=in-app
-ipad-mini-portrait-screenshot-region=in-app
-ipad-mini-landscape-screenshot-region=in-app
-ipad-mini-portrait=in-app
-ipad-mini-landscape=in-app
-ipad-mini-portrait-downloads=in-app
-ipad-mini-landscape-downloads=in-app
-ipad-mini-portrait-stitch=in-app
-ipad-mini-landscape-stitch=in-app
-ipad-mini-portrait-gif=in-app
-ipad-mini-landscape-gif=in-app
-ipad-mini-portrait-fingerprint=in-app
-ipad-mini-landscape-fingerprint=in-app
-ipad-mini-portrait-search=in-app
-ipad-mini-landscape-search=in-app
-ipad-mini-portrait-speed=in-app
-ipad-mini-landscape-speed=in-app
-ipad-mini-portrait-speed-sample=in-app
-ipad-mini-landscape-speed-sample=in-app
-ipad-mini-portrait-speed-caict=in-app
-ipad-mini-landscape-speed-caict=in-app
-ipad-mini-portrait-leak=in-app
-ipad-mini-landscape-leak=in-app
-ipad-mini-portrait-leak-sample=in-app
-ipad-mini-landscape-leak-sample=in-app
-ipad-mini-portrait-dark=in-app
-ipad-mini-landscape-dark=in-app
-ipad-mini-portrait-downloads-dark=in-app
-ipad-mini-landscape-downloads-dark=in-app
-ipad-mini-portrait-gif-dark=in-app
-ipad-mini-landscape-gif-dark=in-app
-ipad-mini-portrait-xxxl=in-app
-ipad-mini-portrait-settings-provider-xxxl=in-app
-ipad-mini-portrait-downloads-xxxl=in-app
-iphone-portrait-settings-translation=in-app
-iphone-portrait-settings-provider=in-app
-iphone-portrait-settings-cards=in-app
-iphone-portrait-screenshot-region=in-app
-iphone-portrait=in-app
-iphone-landscape=in-app
-iphone-portrait-downloads=in-app
-iphone-portrait-stitch=in-app
-iphone-portrait-gif=in-app
-iphone-portrait-fingerprint=in-app
-iphone-portrait-search=in-app
-iphone-portrait-speed=in-app
-iphone-portrait-speed-sample=in-app
-iphone-portrait-speed-caict=in-app
-iphone-portrait-leak=in-app
-iphone-portrait-leak-sample=in-app
-iphone-portrait-dark=in-app
-iphone-portrait-downloads-dark=in-app
-iphone-portrait-gif-dark=in-app
-iphone-portrait-xxxl=in-app
-iphone-portrait-settings-provider-xxxl=in-app
-iphone-portrait-downloads-xxxl=in-app
+ipad-mini-portrait-settings-translation=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-settings-translation=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-settings-provider=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-settings-provider=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-settings-cards=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-settings-cards=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-screenshot-region=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-screenshot-region=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-downloads=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-downloads=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-stitch=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-stitch=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-gif=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-gif=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-fingerprint=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-fingerprint=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-search=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-search=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-speed=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-speed=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-speed-sample=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-speed-sample=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-speed-caict=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-speed-caict=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-leak=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-leak=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-leak-sample=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-leak-sample=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-dark=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-dark=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-downloads-dark=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-downloads-dark=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-gif-dark=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-landscape-gif-dark=in-app mode=offscreen-landscape-layout window=1133x744 (scene stayed portrait; no status bar or safe-area insets)
+ipad-mini-portrait-xxxl=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-portrait-settings-provider-xxxl=in-app mode=device window=744x1133 orientation=portrait
+ipad-mini-portrait-downloads-xxxl=in-app mode=device window=744x1133 orientation=portrait
+iphone-portrait-settings-translation=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-settings-provider=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-settings-cards=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-screenshot-region=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait=in-app mode=device window=402x874 orientation=portrait
+iphone-landscape=in-app mode=device window=874x402 orientation=landscape
+iphone-portrait-downloads=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-stitch=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-gif=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-fingerprint=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-search=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-speed=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-speed-sample=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-speed-caict=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-leak=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-leak-sample=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-dark=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-downloads-dark=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-gif-dark=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-xxxl=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-settings-provider-xxxl=in-app mode=device window=402x874 orientation=portrait
+iphone-portrait-downloads-xxxl=in-app mode=device window=402x874 orientation=portrait
