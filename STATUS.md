@@ -1,6 +1,6 @@
 # AIUtility 开发状态
 
-## 最新（Claude，2026-12-05）：审查三批修正（第 2–9 项；第 10 项写入真机清单；待 CI）
+## 最新（Claude，2026-12-05）：审查三批修正（第 1–9 项；第 10 项写入真机清单），build_apple + build_poc 通过并合并 main
 
 所有者转来的整仓审查加分支复核，拆成三批。第 1 项（泄漏检测）见下一节，已合入本分支；其余：
 
@@ -14,8 +14,10 @@
 - 9 截图 CI：按设备 × 页面固定清单（全套 61 张、new 12 张）逐张核对，缺图或尺寸不对即失败；只有整套齐全才替换 `validation/ui-preview`，否则一张不提交。push 到 main 时缺图同样失败。新增 `scripts/tests/test_app_screenshots.py`（10 项）。
 - 10 签名与 Keychain、PoC 连续启停：只能在 iOS 27 真机做，写入真机清单 1.16、15.25。
 - 每项先由实现代理完成，再由独立代理核对编译与行为；本机没有 Swift，以 CI 结果为准。真机均未验证。
+- 第 1 项（PR #3）按复核补充：部分 STUN / DNS / WebRTC 探测失败时该项为「证据不足」，IPv6 用所有 IPv4 出口作对照，新增 6 项回归测试（`d83f4f7`）。
+- 验证：[Actions 47499118563](https://github.com/7869123/ios/actions/runs/47499118563)（源 `e33e9fc`，build_apple + build_poc + publish_previews all）全部通过：core-linux、apple、poc-sdk、app（编译、Release 归档、未签名 IPA、按清单核对 61 张截图，预览提交于 `e0cb26b`）。前一次 [47495627176](https://github.com/7869123/ios/actions/runs/47495627176) 代码全部通过，截图在 57 / 61 张时碰到旧的 25 分钟步骤时限（新规则下没有提交半套预览），已把时限放宽到 45 分钟。
 
-## 最新（Claude，2026-12-05）：泄漏检测按证据给结论（单独 PR，待 CI）
+## 最新（Claude，2026-12-05）：泄漏检测按证据给结论（PR #3，随上一节一起验证并合并）
 
 - 审查第一批第 1 项（P1）。`LeakAnalysis` 的结论分为「发现异常 / 未发现异常 / 证据不足」，另有「未开 VPN / 代理，不判断泄漏」；新增公开类型 `LeakVerdict` 与 `LeakAnalysis.verdict(_:)`，`LeakFinding.Severity` 的 `.ok` 改为 `.clear` 并新增 `.inconclusive`。探测超时、失败或只有无法比较的结果时一律不显示绿色；VPN 开启不再算作通过的证据。界面图标与说明同步，旧的 `.ok` 测试改写，新增 5 项测试。规则见 NETWORK_TOOLS.md。
 - 验收：没有足够证据，界面绝不显示通过。尚未编译，未在真机验证。
