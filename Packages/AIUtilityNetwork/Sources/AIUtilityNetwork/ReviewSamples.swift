@@ -37,10 +37,11 @@ public enum NetworkReviewSamples {
         ].compactMap { $0 },
         dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil),
               "whoami.ipv4.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil),
-              "whoami.ipv6.akahelp.net": nil],
+              "whoami.ipv6.akahelp.net": DNSWhoami.Answer(resolver: "2001:db8::53", clientSubnet: nil)],
         geo: [
             "203.0.113.10": IPGeo(ip: "203.0.113.10", countryCode: "JP", country: "Japan", asn: 64500, organization: "Example Hosting"),
             "198.51.100.20": IPGeo(ip: "198.51.100.20", countryCode: "CN", country: "China", asn: 64501, organization: "Example ISP"),
             "203.0.113.53": IPGeo(ip: "203.0.113.53", countryCode: "JP", country: "Japan", asn: 64500, organization: "Example Hosting"),
+            "2001:db8::53": IPGeo(ip: "2001:db8::53", countryCode: "JP", country: "Japan", asn: 64500, organization: "Example Hosting"),
         ])
 }

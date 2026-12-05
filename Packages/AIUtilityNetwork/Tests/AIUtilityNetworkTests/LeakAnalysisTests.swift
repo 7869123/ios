@@ -27,6 +27,20 @@ private func egress(_ ip: String, v6: String? = nil, domestic: String? = nil) ->
     return result
 }
 
+/// Every STUN server answered with `ip`.
+private func allSTUN(_ ip: String) -> [String: STUN.Endpoint?] {
+    var result: [String: STUN.Endpoint?] = [:]
+    for server in STUN.servers { result.updateValue(STUN.Endpoint(address: ip, port: 5000), forKey: server.name) }
+    return result
+}
+
+/// Every DNS diagnostic name answered by `resolver`.
+private func allDNS(_ resolver: String) -> [String: DNSWhoami.Answer?] {
+    var result: [String: DNSWhoami.Answer?] = [:]
+    for name in DNSWhoami.names { result.updateValue(DNSWhoami.Answer(resolver: resolver, clientSubnet: nil), forKey: name) }
+    return result
+}
+
 private func severities(_ findings: [LeakFinding], _ kind: LeakFinding.Kind) -> [LeakFinding.Severity] {
     findings.filter { $0.kind == kind }.map(\.severity)
 }
@@ -34,7 +48,7 @@ private func severities(_ findings: [LeakFinding], _ kind: LeakFinding.Kind) -> 
 @Suite("Leak analysis")
 struct LeakAnalysisTests {
     @Test func consistentDirectConnectionHasNoWarning() {
-        let o = LeakObservations(tunnel: direct, egress: egress(homeIP), stun: ["Cloudflare STUN": STUN.Endpoint(address: homeIP, port: 5000)],
+        let o = LeakObservations(tunnel: direct, egress: egress(homeIP), stun: allSTUN(homeIP),
                                  webRTC: [], dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "198.51.100.53", clientSubnet: nil)],
                                  geo: geo)
         let findings = LeakAnalysis.findings(o)
@@ -49,7 +63,7 @@ struct LeakAnalysisTests {
 
     @Test func udpBypassingTheVPNIsAWarning() {
         let o = LeakObservations(tunnel: vpn, egress: egress(exitIP), stun: ["Cloudflare STUN": STUN.Endpoint(address: homeIP, port: 5000)],
-                                 dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil)], geo: geo)
+                                 dns: allDNS("203.0.113.53"), geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(findings.first?.severity == .warning)
         #expect(findings.first?.title == "发现异常")
@@ -138,9 +152,8 @@ struct LeakAnalysisTests {
     }
 
     @Test func vpnWithEveryCheckComparableAndMatchingIsClear() {
-        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"),
-                                 stun: ["Cloudflare STUN": STUN.Endpoint(address: exitIP, port: 5000)],
-                                 dns: ["whoami.ds.akahelp.net": DNSWhoami.Answer(resolver: "203.0.113.53", clientSubnet: nil)], geo: geo)
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP), webRTC: [],
+                                 dns: allDNS("203.0.113.53"), geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(LeakAnalysis.verdict(o) == .clear)
         #expect(findings.first?.title == "未发现异常")
@@ -168,6 +181,69 @@ struct LeakAnalysisTests {
         #expect(severities(findings, .dns) == [.inconclusive])
         #expect(severities(findings, .ipv6) == [.inconclusive])
         #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    /// Everything complete and matching (the clear case), with one probe left unfinished.
+    private func almostClear(stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate]? = [],
+                             dns: [String: DNSWhoami.Answer?] = allDNS("203.0.113.53"),
+                             egress observations: [EgressObservation.Source: EgressObservation?] = egress(exitIP, v6: "2001:db8::20")) -> LeakObservations {
+        LeakObservations(tunnel: vpn, egress: observations, stun: stun, webRTC: webRTC, dns: dns, geo: geo)
+    }
+
+    @Test func oneSTUNServerFailingIsNotClear() {
+        var stun = allSTUN(exitIP)
+        stun.updateValue(nil, forKey: STUN.servers[1].name)
+        let findings = LeakAnalysis.findings(almostClear(stun: stun))
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains(STUN.servers[1].name) == true)
+        #expect(LeakAnalysis.verdict(almostClear(stun: stun)) == .inconclusive)
+    }
+
+    @Test func missingSTUNServerCountsAsUnfinished() {
+        let o = almostClear(stun: [STUN.servers[0].name: STUN.Endpoint(address: exitIP, port: 5000)])
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
+    }
+
+    @Test func noWebRTCResultIsNotClear() {
+        let o = almostClear(webRTC: nil)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("网页 WebRTC") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func oneDNSNameFailingIsNotClear() {
+        var dns = allDNS("203.0.113.53")
+        dns.updateValue(nil, forKey: DNSWhoami.names[2])
+        let o = almostClear(dns: dns)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .dns) == [.inconclusive])
+        #expect(findings.first { $0.kind == .dns }?.detail.contains(DNSWhoami.names[2]) == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func partialFailureDoesNotHideAnAnomaly() {
+        // One STUN server sees the home address, the other failed: still an anomaly.
+        var stun: [String: STUN.Endpoint?] = [:]
+        stun.updateValue(STUN.Endpoint(address: homeIP, port: 5000), forKey: STUN.servers[0].name)
+        stun.updateValue(nil, forKey: STUN.servers[1].name)
+        let o = almostClear(stun: stun)
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.warning])
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
+    @Test func ipv6UsesAnyIPv4ExitAsReference() {
+        // The Cloudflare IPv4 probe failed and the default route went over IPv6; ip.sb still saw the IPv4 exit.
+        let observations: [EgressObservation.Source: EgressObservation?] = [
+            .cloudflareDefault: EgressObservation(source: .cloudflareDefault, ip: "2001:db8::20", country: "BB", detail: nil),
+            .cloudflareIPv4: nil,
+            .cloudflareIPv6: EgressObservation(source: .cloudflareIPv6, ip: "2001:db8::20", country: "BB", detail: nil),
+            .ipSB: EgressObservation(source: .ipSB, ip: exitIP, country: "BB", detail: nil),
+        ]
+        #expect(severities(LeakAnalysis.findings(almostClear(egress: observations)), .ipv6) == [.clear])
+        var leaking = observations
+        leaking.updateValue(EgressObservation(source: .cloudflareIPv6, ip: "2001:db8::10", country: "AA", detail: nil), forKey: .cloudflareIPv6)
+        #expect(severities(LeakAnalysis.findings(almostClear(egress: leaking)), .ipv6) == [.warning])
     }
 
     @Test func noWebExitMakesUDPInconclusive() {
