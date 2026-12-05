@@ -183,7 +183,7 @@ jobs:
     runs-on: macos-latest
     permissions:
       contents: write
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         id: checkout
@@ -251,7 +251,8 @@ jobs:
         # is absent or wrong. No continue-on-error: a partial set must not look like a pass.
         id: screenshots
         if: github.event_name == 'push' || inputs.publish_previews
-        timeout-minutes: 25
+        # 61 shots took 15-25 min on recent runners; run 47495627176 hit 25 min at 57/61.
+        timeout-minutes: 45
         env:
           SCREENSHOT_SET: ${{ inputs.screenshot_set || 'all' }}
         run: bash scripts/app_screenshots.sh
