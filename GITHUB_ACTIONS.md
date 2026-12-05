@@ -58,7 +58,7 @@ swift test --package-path Packages/AIUtilityMedia
 | push | 只在 main 上触发：core-linux → apple → app | 合并后的完整验证（PR 分支上的 push 不再重复触发） |
 | 手动 workflow_dispatch，`build_apple` | core-linux → apple → app（编译、Archive、未签名 IPA；不截图） | **合并 PR 前必须跑一次并通过** |
 | 手动，`build_poc` | core-linux → poc-sdk（xcode-27） | 仅在 PoC 源码或其 CI 变更时需要 |
-| 手动，`publish_previews`（配合 `build_apple`） | app 末尾截图并提交缩小的图到 `validation/ui-preview/`；`screenshot_set=all` 替换全部预览（包括最新页面），`new` 只替换最新几页、保留其余 | 该 job 为此拥有 `contents: write`；一张都没截到时步骤失败、不提交；缺失的页面写进 SOURCE.txt 并给出警告 |
+| 手动，`publish_previews`（配合 `build_apple`） | app 末尾截图并提交缩小的图到 `validation/ui-preview/`；`screenshot_set=all` 替换全部预览（包括最新页面），`new` 只替换最新几页、保留其余 | 该 job 为此拥有 `contents: write`；按设备 × 页面清单逐项核对，**缺任何一张或尺寸不对就让 job 失败、一张都不提交、不删旧预览**（见下文「截图清单与预览提交」） |
 | 手动，`diagnostics` | diagnostics（macOS，`scripts/ci_diagnostics.sh`） | 真机前诊断：Vision 语言组合、超高图、带方向图片的框选、PNG 文本块、HEIC、GIF 内存、Keychain。每项单独进程、限时，卡住时附 `sample` 调用栈；只输出 DIAG 结论，不因结论失败 |
 | 手动，`live_checks` | live-checks（macOS） | 只读访问真实公开站点（元数据和 HEAD，不下载、不用 Key）；另跑 `AIUtilityNetwork` 的 `LiveNetworkChecks`（Cloudflare trace / 1 MB 下载 / 100 KB 上传、ip.sb、IPIP、两个 STUN、三条 Akamai DNS TXT、信通院控制面的出口定位与节点列表（不申请会话、不测速），报告不写地址）；站点拒绝本机房地址或 UDP 被拦记为 unavailable，不算通过 |
 | 每次 core-linux 与 apple | 也编译并测试 `Packages/AIUtilityNetwork`（apple 另做模拟器 / 真机 SDK 编译） | 2026-11-21 起 |
@@ -68,6 +68,16 @@ swift test --package-path Packages/AIUtilityMedia
 开发节奏：批量本地开发，推送前运行 `scripts/prepush_check.sh`（语法、资源、diff 与敏感信息扫描），一批相关改动完成后再手动跑一次 `build_apple` 完整验证；失败时根据真实日志集中修复后再触发。默认跳过的运行时测试和 PoC 不能标成通过。
 
 打开仓库 **Actions → Swift validation**，核对目标分支和源 SHA。工程审查在 `codex/poc-engineering-audit` 同时勾选 build_apple/build_poc，保持 publish_previews=false，避免向 Claude 分支写入截图。不要触发或取消他人的运行。PR 与手动运行使用不同 ref，不能假定它们会互相取消。
+
+### 截图清单与预览提交（2026-12-05 起）
+
+截图由 `scripts/app_screenshots.sh` 在 app job 末尾生成：手动 `publish_previews`，以及每次 push 到 main（只截图、不提交预览）。
+
+- **期望清单事先固定**：脚本内的清单按「设备 × 方向 × 页面 × 外观 × 字号」列出每张图，不再由实际跑到的步骤临时追加，所以设备创建失败、字号设置失败或中途退出时，没跑到的图同样算缺失。`bash scripts/app_screenshots.sh --manifest all|new` 打印清单：`all` 共 61 张（iPad mini 39：所有页面竖横两向、深色 3 页两向、超大字号 3 页竖屏；iPhone 22：所有页面竖屏、首页加横屏），`new` 只有最新 4 页共 12 张（iPad 竖横、iPhone 竖屏）。
+- **逐项核对**：截图结束后 `--verify` 对清单中每张图检查：`<名称>.png` 存在（只拿到 simctl 原始帧 `-raw.png` 也算缺失）、是完整 PNG（有 IHDR 与结尾 IEND）、宽高不为 0、方向与名称一致（portrait 高 > 宽，landscape 宽 > 高）、短边不少于 300 px、长短边比符合该设备（iPad mini 1.3–1.75，iPhone 1.7–2.4）。结果写入 `verify.txt`，日志列出每张缺失或不合格的图及原因；有任何问题截图步骤即失败（已去掉 `continue-on-error`），app job 随之失败，push 到 main 时同样如此。
+- **完整才提交**：提交步骤只在截图步骤成功后运行，并再核对一次清单；先在 `$RUNNER_TEMP/ui-preview` 把整套图转成 JPEG（`sips`，长边 1200、质量 70）并写好 `SOURCE.txt`，全部转换成功后才动 `validation/ui-preview/`：`all` 整体替换文件夹，`new` 只覆盖这 12 张和 `SOURCE.txt`（记录 `previous_run` / `previous_full_run`，其余图片来自更早的运行）。任何一步失败都一张不提交、旧预览原样保留。
+- `SOURCE.txt` 每行为 `<名称>=in-app <App 写出的模式与窗口尺寸>`；不再有 `missing` 行。截图 artifact（`app-screenshots-运行ID-尝试次数`）含原图及其 `<名称>.info.txt`、`manifest.txt`、`expected.txt`、`missing.txt`（未等到 App 内截图的名称）、`verify.txt` 和 `screenshots.log`。
+- 改页面时同步改脚本里的清单；`scripts/tests/test_app_screenshots.py` 校验清单数量与核对逻辑（不需要模拟器，`scripts/prepush_check.sh` 会运行）。
 
 ## 4. 构建失败同样保存证据
 

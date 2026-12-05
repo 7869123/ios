@@ -244,10 +244,13 @@ jobs:
           path: artifacts/app-ipa/AIUtility-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
-      - name: Capture home review screenshots (iPad mini primary, iPhone compatibility)
+      - name: Capture review screenshots and check every expected device x page image
         # Only when previews are published (or after a merge to main); an IPA-only run skips ~15-20 min.
+        # The script checks the fixed device x page list of the chosen set (file present, valid PNG,
+        # orientation and size of that device) and fails the job, listing what is missing, if any image
+        # is absent or wrong. No continue-on-error: a partial set must not look like a pass.
+        id: screenshots
         if: github.event_name == 'push' || inputs.publish_previews
-        continue-on-error: true
         timeout-minutes: 25
         env:
           SCREENSHOT_SET: ${{ inputs.screenshot_set || 'all' }}
@@ -275,38 +278,61 @@ jobs:
           if-no-files-found: error
           include-hidden-files: false
       - name: Commit downscaled previews to this branch (manual review runs only)
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_previews
+        # Runs only after the capture step passed its full check. Nothing in validation/ui-preview is
+        # deleted or replaced unless the whole set converted cleanly in a staging folder first.
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_previews && steps.screenshots.outcome == 'success'
         shell: bash
         env:
           TOKEN: ${{ github.token }}
+          SET_NAME: ${{ inputs.screenshot_set || 'all' }}
         run: |
           set -euo pipefail
           shots=artifacts/app/screenshots
-          expected="$shots/expected.txt"
-          # Nothing captured at all (no simulator, no runtime, timeout): fail instead of committing an empty folder.
-          [ -s "$expected" ] || { echo "::error::no screenshot list; capture step did not run to completion"; exit 1; }
-          captured=0
-          while read -r n; do [ -f "$shots/$n.png" ] && captured=$((captured + 1)); done < "$expected"
-          [ "$captured" -gt 0 ] || { echo "::error::no in-app screenshots captured"; exit 1; }
-          set_name="${{ inputs.screenshot_set || 'all' }}"
-          # "all" starts from an empty folder so no older preview looks current; "new" replaces only its own pages.
-          if [ "$set_name" = "all" ]; then rm -rf validation/ui-preview; fi
-          mkdir -p validation/ui-preview
+          preview=validation/ui-preview
+          # Check the complete expected list again (same check as the capture step): any missing or bad
+          # image stops here, before the previews are touched.
+          bash scripts/app_screenshots.sh --verify "$shots" "$SET_NAME"
+          names=$(bash scripts/app_screenshots.sh --manifest "$SET_NAME")
+          expected_count=$(printf '%s\n' "$names" | grep -c .)
+          # Build the whole set in a staging folder first.
+          stage="$RUNNER_TEMP/ui-preview"
+          rm -rf "$stage"
+          mkdir -p "$stage"
           {
-            printf 'run=%s\nsha=%s\nset=%s\n' "${{ github.run_id }}" "${{ github.sha }}" "$set_name"
-            [ "$set_name" = "all" ] || echo "note=only the pages below are from this run; other images are from earlier runs"
-          } > validation/ui-preview/SOURCE.txt
-          while read -r n; do
-            f="$shots/$n.png"
-            if [ -f "$f" ]; then
-              sips -s format jpeg -s formatOptions 70 -Z 1200 "$f" --out "validation/ui-preview/$n.jpg" >/dev/null
-              echo "$n=in-app" >> validation/ui-preview/SOURCE.txt
-            else
-              rm -f "validation/ui-preview/$n.jpg"
-              echo "$n=missing (see screenshots.log in the app-screenshots artifact)" >> validation/ui-preview/SOURCE.txt
-              echo "::warning::screenshot $n missing"
+            printf 'run=%s\nsha=%s\nset=%s\n' "${{ github.run_id }}" "${{ github.sha }}" "$SET_NAME"
+            if [ "$SET_NAME" = "new" ]; then
+              echo "note=only the pages below are from this run; other images are from earlier runs"
+              if [ -f "$preview/SOURCE.txt" ]; then
+                previous_run=$(grep -m1 '^run=' "$preview/SOURCE.txt" | cut -d= -f2- || true)
+                if grep -qx 'set=all' "$preview/SOURCE.txt"; then
+                  full_run="$previous_run"
+                else
+                  full_run=$(grep -m1 '^previous_full_run=' "$preview/SOURCE.txt" | cut -d= -f2- || true)
+                fi
+                echo "previous_run=${previous_run:-unknown}"
+                echo "previous_full_run=${full_run:-unknown}"
+              fi
             fi
-          done < "$expected"
+          } > "$stage/SOURCE.txt"
+          converted=0
+          for n in $names; do
+            sips -s format jpeg -s formatOptions 70 -Z 1200 "$shots/$n.png" --out "$stage/$n.jpg" >/dev/null
+            [ -s "$stage/$n.jpg" ] || { echo "::error::could not convert $n.png to JPEG; nothing committed"; exit 1; }
+            info=$(head -n 1 "$shots/$n.info.txt" 2>/dev/null || true)
+            echo "$n=in-app${info:+ $info}" >> "$stage/SOURCE.txt"
+            converted=$((converted + 1))
+          done
+          [ "$converted" -eq "$expected_count" ] || { echo "::error::converted $converted of $expected_count previews; nothing committed"; exit 1; }
+          echo "staged $converted previews (set: $SET_NAME)"
+          # Complete: "all" replaces the whole folder, "new" replaces only its own pages and SOURCE.txt.
+          if [ "$SET_NAME" = "all" ]; then
+            rm -rf "$preview"
+            mkdir -p "$(dirname "$preview")"
+            cp -R "$stage" "$preview"
+          else
+            mkdir -p "$preview"
+            cp "$stage"/*.jpg "$stage/SOURCE.txt" "$preview/"
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
           git add -A validation/ui-preview
