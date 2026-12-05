@@ -264,12 +264,19 @@ public struct CAICTOutcome: Sendable, Equatable {
 }
 
 /// Locate → node list → handshake ranking → session key → latency, download, upload → release the key.
-/// The key is released on every path after it was granted, including cancellation.
+/// Once a node has granted a key, the run has exactly one exit: the key is released once on every path (result,
+/// error, cancellation in preparation or during measurement), and the release itself is not cancelled.
 public struct CAICTSpeedTest: Sendable {
     public let transport: any CAICTTransport
     public let plan: CAICTPlan
     public init(transport: any CAICTTransport, plan: CAICTPlan = CAICTPlan()) {
         self.transport = transport; self.plan = plan
+    }
+
+    /// A key a node granted; it must be released (`release`) exactly once.
+    private struct Session: Sendable {
+        let node: CAICTNode
+        let key: String
     }
 
     public func run(progress: @escaping @Sendable (SpeedTestProgress) -> Void = { _ in }) async throws(NetworkToolError) -> CAICTOutcome {
@@ -280,30 +287,50 @@ public struct CAICTSpeedTest: Sendable {
             let ranked = await rank(nodes)
             try Task.checkCancellation()
             let time = await serverTime()
-            let imei = CAICT.randomIMEI()
-            var session: (node: CAICTNode, key: String)?
-            for node in ranked.prefix(max(1, plan.candidates)) {
-                try Task.checkCancellation()
-                let request = CAICT.dovalidRequest(node: node, imei: imei, time: time)
-                guard let reply = try? await transport.exchange(host: node.host, port: node.port, request: request),
-                      reply.status == 200 else { continue }
-                if case .granted(let key) = CAICT.grant(String(decoding: reply.body.prefix(512), as: UTF8.self)) {
-                    session = (node, key)
-                    break
-                }
-            }
             try Task.checkCancellation()
-            guard let session else { throw NetworkToolError.noServer }
-            do {
-                let outcome = try await measure(session.node, key: session.key, location: location, progress: progress)
-                await release(session.node, key: session.key)
-                return outcome
-            } catch {
-                await release(session.node, key: session.key)
-                throw error
+            guard let session = await openSession(ranked, time: time) else {
+                try Task.checkCancellation()
+                throw NetworkToolError.noServer
             }
+            // The node now holds a session for this test. Nothing between here and `release` may leave early:
+            // `measured` catches everything (including cancellation), so the key is released exactly once.
+            let outcome = await measured(session, location: location, progress: progress)
+            await release(session)
+            return try outcome.get()
         } catch {
             throw Task.isCancelled ? .cancelled : NetworkToolError.classify(error)
+        }
+    }
+
+    /// Asks the ranked nodes in turn for a session. Never throws: a key the node granted always reaches the caller,
+    /// so the caller can release it. Each request runs outside the test task: Stop while it is on the way does not
+    /// cut the connection (the node may already have granted), it lets the reply arrive and asks no further node.
+    private func openSession(_ ranked: [CAICTNode], time: Int) async -> Session? {
+        let transport = self.transport
+        let imei = CAICT.randomIMEI()
+        for node in ranked.prefix(max(1, plan.candidates)) {
+            if Task.isCancelled { return nil }
+            let request = CAICT.dovalidRequest(node: node, imei: imei, time: time)
+            let answer: HTTPWire.Response? = await Task.detached {
+                try? await transport.exchange(host: node.host, port: node.port, request: request)
+            }.value
+            guard let reply = answer, reply.status == 200 else { continue }
+            if case .granted(let key) = CAICT.grant(String(decoding: reply.body.prefix(512), as: UTF8.self)) {
+                return Session(node: node, key: key)
+            }
+        }
+        return nil
+    }
+
+    /// The measurement as a value: success, error or cancellation all come back here, never as a throw.
+    private func measured(_ session: Session, location: CAICTLocation,
+                          progress: @escaping @Sendable (SpeedTestProgress) -> Void) async -> Result<CAICTOutcome, any Error> {
+        do {
+            try Task.checkCancellation()
+            let outcome = try await measure(session.node, key: session.key, location: location, progress: progress)
+            return .success(outcome)
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -358,9 +385,9 @@ public struct CAICTSpeedTest: Sendable {
     }
 
     /// Runs outside the (possibly cancelled) test task, so the node's quota is freed even after Stop.
-    private func release(_ node: CAICTNode, key: String) async {
-        let transport = self.transport
-        let request = CAICT.releaseRequest(node: node, key: key)
+    private func release(_ session: Session) async {
+        let transport = self.transport, node = session.node
+        let request = CAICT.releaseRequest(node: node, key: session.key)
         await Task.detached {
             _ = try? await transport.exchange(host: node.host, port: node.port, request: request)
         }.value

@@ -120,6 +120,9 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
 
     private func runCloudflare(maxBytes: Int64, continuation: AsyncStream<SpeedTestProgress>.Continuation) async {
         let transport = CloudflareSpeedTransport()
+        // The session keeps the transport alive until invalidated: one cleanup for every exit (result, error,
+        // Stop during the node lookup or the test). `engine.run` returns only after all its requests have ended.
+        defer { transport.invalidate() }
         let engine = SpeedTestEngine(transport: transport, plan: SpeedTestPlan(maxTotalBytes: maxBytes))
         node = try? await EgressLookup(fetch: EgressLookup.urlSessionFetch).observe(.cloudflareDefault)
         do {
@@ -127,7 +130,6 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
         } catch {
             message = Self.failure(error)
         }
-        transport.invalidate()
     }
 
     private func runCAICT(maxBytes: Int64, continuation: AsyncStream<SpeedTestProgress>.Continuation) async {

@@ -151,23 +151,82 @@ struct HTTPWireTests {
 
 /// In-memory nodes: .10 refuses sessions (answers "-1-") but has the fastest handshake, .11 grants, .12 is slow.
 private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
+    /// Where the fake cancels the task that runs the test (simulating Stop at that moment).
+    enum CancelPoint: Sendable {
+        /// While fetching the server time, before any session is asked for.
+        case serverTime
+        /// At the first handshake probe after the key was granted (start of measuring).
+        case firstProbeAfterGrant
+    }
+
     private let lock = NSLock()
     private var releasedKeys: [String] = []
+    private var releaseInCancelledTask: [Bool] = []
     private var sessionRequests: [String] = []
+    private var granted = false
+    private var cancelled = false
+    private var grantExchangeCancelled: [Bool] = []
+    private var gate: CheckedContinuation<Void, Never>?
+    private var gateOpen = false
     let grantingHost: String?
     let bytesPerTick: Int
+    let cancelAt: CancelPoint?
+    /// Data connections are refused (the stream fails at once), so the download moves nothing.
+    let refuseStreams: Bool
+    /// The granting node holds its reply until `openGate()`; `grantReached` yields its host once it is holding.
+    let holdGrant: Bool
+    let grantReached: AsyncStream<String>
+    private let grantReachedContinuation: AsyncStream<String>.Continuation
 
-    init(grantingHost: String? = "198.51.100.11", bytesPerTick: Int = 10_000) {
+    init(grantingHost: String? = "198.51.100.11", bytesPerTick: Int = 10_000, cancelAt: CancelPoint? = nil,
+         refuseStreams: Bool = false, holdGrant: Bool = false) {
         self.grantingHost = grantingHost; self.bytesPerTick = bytesPerTick
+        self.cancelAt = cancelAt; self.refuseStreams = refuseStreams; self.holdGrant = holdGrant
+        let pair = AsyncStream.makeStream(of: String.self)
+        grantReached = pair.stream; grantReachedContinuation = pair.continuation
     }
 
     var released: [String] { lock.lock(); defer { lock.unlock() }; return releasedKeys }
+    /// One entry per release: whether the task sending it was cancelled (it must not be).
+    var releaseCancelled: [Bool] { lock.lock(); defer { lock.unlock() }; return releaseInCancelledTask }
     var asked: [String] { lock.lock(); defer { lock.unlock() }; return sessionRequests }
+    /// One entry per granting dovalid exchange: whether its task was cancelled when the reply went back.
+    var grantCancelled: [Bool] { lock.lock(); defer { lock.unlock() }; return grantExchangeCancelled }
     /// UUID-like session key (letters, digits and dashes, as the grant parser requires).
     static func key(for host: String) -> String { "0f8e2a6c-" + host.replacingOccurrences(of: ".", with: "-") }
     // NSLock may not be taken directly in async functions (Swift 6); these synchronous helpers do it.
     private func noteSession(_ host: String) { lock.lock(); sessionRequests.append(host); lock.unlock() }
-    private func noteRelease(_ key: String) { lock.lock(); releasedKeys.append(key); lock.unlock() }
+    private func noteRelease(_ key: String, inCancelledTask: Bool) {
+        lock.lock(); releasedKeys.append(key); releaseInCancelledTask.append(inCancelledTask); lock.unlock()
+    }
+    private func noteGranted() { lock.lock(); granted = true; lock.unlock() }
+    private var wasGranted: Bool { lock.lock(); defer { lock.unlock() }; return granted }
+    private func noteGrantCancelled(_ value: Bool) { lock.lock(); grantExchangeCancelled.append(value); lock.unlock() }
+    private func install(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        let open = gateOpen
+        if !open { gate = continuation }
+        lock.unlock()
+        if open { continuation.resume() }
+    }
+    /// Lets a held grant reply go back.
+    func openGate() {
+        lock.lock()
+        gateOpen = true
+        let waiting = gate
+        gate = nil
+        lock.unlock()
+        waiting?.resume()
+    }
+    /// Cancels the current task the first time `point` is reached.
+    private func cancel(at point: CancelPoint) {
+        guard cancelAt == point else { return }
+        lock.lock()
+        let first = !cancelled
+        cancelled = true
+        lock.unlock()
+        if first { withUnsafeCurrentTask { (task: UnsafeCurrentTask?) -> Void in task?.cancel() } }
+    }
 
     func fetch(_ url: URL, userAgent: String) async throws -> Data {
         #expect(userAgent.contains("CnSpeedtest"))
@@ -180,15 +239,19 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
              {"hostid":"4","pname":"示例省","city":"丁市","port":"65499","hostname":"丁电信","hostip":"198.51.100.13"}]
             """#.utf8)
         }
-        if url.path.hasSuffix("time.php") { return Data("1700000000\n".utf8) }
+        if url.path.hasSuffix("time.php") {
+            cancel(at: .serverTime)
+            return Data("1700000000\n".utf8)
+        }
         throw NetworkToolError.network
     }
 
     func connectTime(host: String, port: UInt16) async throws -> TimeInterval {
+        if wasGranted { cancel(at: .firstProbeAfterGrant) }
         switch host {
-        case "198.51.100.10": 0.005
-        case "198.51.100.11": 0.010
-        case "198.51.100.12": 0.050
+        case "198.51.100.10": return 0.005
+        case "198.51.100.11": return 0.010
+        case "198.51.100.12": return 0.050
         default: throw NetworkToolError.timeout
         }
     }
@@ -198,11 +261,18 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
         if text.hasPrefix("GET /speed/dovalid?") {
             noteSession(host)
             #expect(text.contains("&time=1700000000&"))
-            return HTTPWire.Response(status: 200, body: Data((host == grantingHost ? "1-" + Self.key(for: host) : "-1-").utf8))
+            guard host == grantingHost else { return HTTPWire.Response(status: 200, body: Data("-1-".utf8)) }
+            if holdGrant {
+                grantReachedContinuation.yield(host)
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in self.install(continuation) }
+            }
+            noteGranted()
+            noteGrantCancelled(Task.isCancelled)
+            return HTTPWire.Response(status: 200, body: Data(("1-" + Self.key(for: host)).utf8))
         }
         if text.hasPrefix("POST /speed/dovalid?key=") {
             let key = String(text.dropFirst("POST /speed/dovalid?key=".count).prefix { $0 != " " })
-            noteRelease(key)
+            noteRelease(key, inCancelledTask: Task.isCancelled)
             return HTTPWire.Response(status: 200, body: Data(("1-" + key).utf8))
         }
         return HTTPWire.Response(status: 404, body: Data())
@@ -210,6 +280,7 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
 
     func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter) async throws {
         #expect(host == grantingHost)
+        if refuseStreams { throw NetworkToolError.httpStatus(403) }
         while true {
             counter.add(bytesPerTick)
             try await Task.sleep(nanoseconds: 5_000_000)
@@ -267,6 +338,57 @@ struct CAICTEngineTests {
         task.cancel()
         await #expect(throws: NetworkToolError.cancelled) { try await task.value }
         #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.releaseCancelled == [false])
+    }
+
+    // Session clean-up: once a key is granted it is released exactly once, whatever ends the run.
+
+    @Test(.timeLimit(.minutes(1))) func normalEndReleasesOnceOutsideTheTask() async throws {
+        let fake = FakeCAICT()
+        _ = try await CAICTSpeedTest(transport: fake, plan: quick).run()
+        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.releaseCancelled == [false])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func stopWhileGrantIsOnTheWayReleasesOnlyTheGrantedKeyOnce() async {
+        // .10 refuses (no key, nothing to release); .11 grants, and Stop lands before its reply has been handled.
+        let fake = FakeCAICT(holdGrant: true)
+        let plan = quick
+        let task = Task { try await CAICTSpeedTest(transport: fake, plan: plan).run() }
+        for await _ in fake.grantReached { break }
+        task.cancel()
+        fake.openGate()
+        await #expect(throws: NetworkToolError.cancelled) { try await task.value }
+        #expect(fake.asked == ["198.51.100.10", "198.51.100.11"])
+        // Stop did not cut the session request short, so the granted key was read and released.
+        #expect(fake.grantCancelled == [false])
+        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.releaseCancelled == [false])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func stopAtFirstProbeAfterGrantReleasesOnce() async {
+        let fake = FakeCAICT(cancelAt: .firstProbeAfterGrant)
+        let plan = quick
+        let task = Task { try await CAICTSpeedTest(transport: fake, plan: plan).run() }
+        await #expect(throws: NetworkToolError.cancelled) { try await task.value }
+        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.releaseCancelled == [false])
+    }
+
+    @Test(.timeLimit(.minutes(1))) func stopBeforeAnySessionAsksNoNodeAndReleasesNothing() async {
+        let fake = FakeCAICT(cancelAt: .serverTime)
+        let plan = quick
+        let task = Task { try await CAICTSpeedTest(transport: fake, plan: plan).run() }
+        await #expect(throws: NetworkToolError.cancelled) { try await task.value }
+        #expect(fake.asked.isEmpty)
+        #expect(fake.released.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func failedMeasurementReleasesOnce() async {
+        let fake = FakeCAICT(refuseStreams: true)
+        await #expect(throws: NetworkToolError.unexpectedResponse) { try await CAICTSpeedTest(transport: fake, plan: quick).run() }
+        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.releaseCancelled == [false])
     }
 
     @Test(.timeLimit(.minutes(1))) func noGrantingNode() async {
