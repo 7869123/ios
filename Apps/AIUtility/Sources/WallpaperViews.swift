@@ -4,8 +4,11 @@ import PhotosUI
 import UniformTypeIdentifiers
 
 /// A wallpaper being edited: `data` is set for a newly chosen image and nil when re-positioning the saved one.
+/// `scheme` is the light or dark slot locked when the edit started; preview and save use it even if
+/// `WallpaperStore.editing` or the system appearance changes while the editor is open.
 struct WallpaperDraft: Identifiable {
     let id = UUID()
+    let scheme: WallpaperScheme
     let image: UIImage
     let data: Data?
     var layout: WallpaperLayout
@@ -16,6 +19,8 @@ struct WallpaperDraft: Identifiable {
 /// drag to move, pinch to zoom; nothing is saved until 保存.
 @MainActor struct WallpaperEditorView: View {
     let image: UIImage
+    /// The slot being edited, fixed for the editor's lifetime.
+    let scheme: WallpaperScheme
     let onSave: (WallpaperLayout, Double) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(AppearanceStore.self) private var appearance: AppearanceStore?
@@ -27,6 +32,7 @@ struct WallpaperDraft: Identifiable {
 
     init(draft: WallpaperDraft, onSave: @escaping (WallpaperLayout, Double) -> Void) {
         image = draft.image
+        scheme = draft.scheme
         self.onSave = onSave
         _layout = State(initialValue: draft.layout)
         _scrim = State(initialValue: draft.scrim)
@@ -44,6 +50,9 @@ struct WallpaperDraft: Identifiable {
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
+                Label("正在编辑\(scheme.title)模式壁纸，保存只改这一套", systemImage: scheme == .dark ? "moon" : "sun.max")
+                    .font(.subheadline.weight(.semibold))
+
                 Picker("预览方向", selection: $landscape) {
                     Text("竖屏").tag(false)
                     Text("横屏").tag(true)
@@ -168,6 +177,9 @@ struct WallpaperDraft: Identifiable {
     @Environment(\.colorScheme) private var colorScheme
     @State private var photoItem: PhotosPickerItem?
     @State private var importingFile = false
+    @State private var choosingPhoto = false
+    /// Slot the next chosen photo or file goes to, locked when 从照片… / 从文件选择 is tapped.
+    @State private var pickTarget: WallpaperScheme = .light
     @State private var draft: WallpaperDraft?
     @State private var loading = false
     @State private var message: String?
@@ -196,23 +208,25 @@ struct WallpaperDraft: Identifiable {
             if loading { ProgressView("正在处理图片…") }
             if let message { Text(message).font(.subheadline).foregroundStyle(UtilityTheme.inkSecondary) }
         }
+        .photosPicker(isPresented: $choosingPhoto, selection: $photoItem, matching: .images)
         .onChange(of: photoItem) { _, item in
             guard let item, !loading else { return }
-            Task { await loadPhoto(item) }
+            let target = pickTarget
+            Task { await loadPhoto(item, for: target) }
         }
         .fileImporter(isPresented: $importingFile, allowedContentTypes: [.image]) { result in
             Task { await loadFile(result) }
         }
         .fullScreenCover(item: $draft) { draft in
             WallpaperEditorView(draft: draft) { layout, scrim in commit(draft, layout: layout, scrim: scrim) }
-                .environment(\.colorScheme, editingScheme)
+                .environment(\.colorScheme, draft.scheme.colorScheme)
         }
         // Start on the wallpaper that is showing now.
         .onAppear { store.editing = WallpaperScheme(colorScheme) }
     }
 
     /// Previews render in the appearance being edited (dark scrim and glass for the dark wallpaper).
-    private var editingScheme: ColorScheme { store.editing == .dark ? .dark : .light }
+    private var editingScheme: ColorScheme { store.editing.colorScheme }
 
     private var modeTitle: String {
         switch store.mode { case .custom: "自定义壁纸"; case .bundled: "默认壁纸"; case .plain: "纯色背景" }
@@ -220,16 +234,20 @@ struct WallpaperDraft: Identifiable {
 
     @ViewBuilder private var buttons: some View {
         let pickTitle = store.image == nil ? "从照片选择" : "从照片更换"
-        PhotosPicker(selection: $photoItem, matching: .images) {
+        Button { pickTarget = store.editing; choosingPhoto = true } label: {
             Label(pickTitle, systemImage: "photo.on.rectangle")
         }
         .buttonStyle(PrimaryActionStyle())
         .disabled(loading)
-        Button { importingFile = true } label: { Label("从文件选择", systemImage: "folder") }
+        Button { pickTarget = store.editing; importingFile = true } label: { Label("从文件选择", systemImage: "folder") }
             .buttonStyle(.bordered).disabled(loading)
-        if let image = store.image {
+        if store.image != nil {
             Button {
-                draft = WallpaperDraft(image: image, data: nil, layout: store.layout, scrim: store.scrim)
+                let target = store.editing
+                let slot = store.slot(target)
+                if let image = slot.image {
+                    draft = WallpaperDraft(scheme: target, image: image, data: nil, layout: slot.layout, scrim: slot.scrim)
+                }
             } label: { Label("调整位置", systemImage: "arrow.up.and.down.and.arrow.left.and.right") }
                 .buttonStyle(.bordered).disabled(loading)
         }
@@ -247,19 +265,21 @@ struct WallpaperDraft: Identifiable {
         }
     }
 
-    private func loadPhoto(_ item: PhotosPickerItem) async {
+    private func loadPhoto(_ item: PhotosPickerItem, for target: WallpaperScheme) async {
         // Show progress while Photos delivers the original (it may download from iCloud first).
         loading = true; message = nil
         defer { photoItem = nil; loading = false }
         do {
             guard let data = try await item.loadTransferable(type: Data.self) else { message = "无法读取所选照片。"; return }
-            await prepare(data)
+            await prepare(data, for: target)
         } catch {
             message = "无法读取所选照片。"
         }
     }
 
     private func loadFile(_ result: Result<URL, any Error>) async {
+        // Locked when 从文件选择 was tapped; the segment may change while the file is read.
+        let target = pickTarget
         guard case .success(let url) = result else { message = "未选择文件。"; return }
         loading = true; message = nil
         // Read off the main thread: a large or cloud-backed file would otherwise freeze the UI.
@@ -270,17 +290,18 @@ struct WallpaperDraft: Identifiable {
         }.value
         loading = false
         guard let data else { message = "无法读取所选文件。"; return }
-        await prepare(data)
+        await prepare(data, for: target)
     }
 
-    private func prepare(_ original: Data) async {
+    private func prepare(_ original: Data, for target: WallpaperScheme) async {
         loading = true
         defer { loading = false }
         do {
             let prepared = try await Task.detached(priority: .userInitiated) { try WallpaperStore.prepare(original) }.value
             guard let image = UIImage(data: prepared) else { message = "图片格式不受支持。"; return }
             message = nil
-            draft = WallpaperDraft(image: image, data: prepared, layout: WallpaperLayout(), scrim: store.scrim)
+            draft = WallpaperDraft(scheme: target, image: image, data: prepared, layout: WallpaperLayout(),
+                                   scrim: store.slot(target).scrim)
         } catch {
             message = "图片格式不受支持或文件已损坏。"
         }
@@ -288,10 +309,10 @@ struct WallpaperDraft: Identifiable {
 
     private func commit(_ draft: WallpaperDraft, layout: WallpaperLayout, scrim: Double) {
         if let data = draft.data {
-            do { try store.save(imageData: data, layout: layout, scrim: scrim); message = "壁纸已保存。" }
+            do { try store.save(imageData: data, layout: layout, scrim: scrim, for: draft.scheme); message = "壁纸已保存。" }
             catch { message = "保存失败，原壁纸保持不变。" }
         } else {
-            store.update(layout: layout, scrim: scrim)
+            store.update(layout: layout, scrim: scrim, for: draft.scheme)
             message = "位置已更新。"
         }
     }

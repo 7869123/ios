@@ -70,6 +70,8 @@ enum WallpaperScheme: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var title: String { self == .light ? "浅色" : "深色" }
     init(_ colorScheme: ColorScheme) { self = colorScheme == .dark ? .dark : .light }
+    /// The appearance this wallpaper is shown in, for rendering previews of it.
+    var colorScheme: ColorScheme { self == .dark ? .dark : .light }
 }
 
 /// One appearance's wallpaper: custom image, bundled default or plain backdrop, plus layout and scrim.
@@ -86,10 +88,11 @@ struct WallpaperSlot {
 /// Settings edit one slot at a time (`editing`); the backdrop shows the slot of the current appearance.
 @Observable @MainActor final class WallpaperStore {
     private(set) var slots: [WallpaperScheme: WallpaperSlot] = [:]
-    /// The slot the settings page and editor change.
+    /// The slot the settings page shows and changes. It follows the card's segment and the current
+    /// appearance, so the editor does not read it: a draft locks its own target (`WallpaperDraft.scheme`).
     var editing: WallpaperScheme = .light
 
-    // The editing slot, so the editor and settings code read one wallpaper as before.
+    // The editing slot, so the settings cards read one wallpaper as before (the editor reads its draft).
     var mode: WallpaperMode { slot(editing).mode }
     var image: UIImage? { slot(editing).image }
     var layout: WallpaperLayout { slot(editing).layout }
@@ -140,24 +143,30 @@ struct WallpaperSlot {
         return slot
     }
 
-    /// Saves a newly chosen image (already prepared with `prepare`) with its layout, for the editing slot.
-    func save(imageData: Data, layout: WallpaperLayout, scrim: Double) throws {
+    /// Saves a newly chosen image (already prepared with `prepare`) with its layout into `scheme`'s slot.
+    /// The editor passes the target it locked when it opened, never the current `editing`.
+    func save(imageData: Data, layout: WallpaperLayout, scrim: Double, for scheme: WallpaperScheme) throws {
         guard let decoded = UIImage(data: imageData) else { throw WallpaperError.unreadable }
         try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
-        try imageData.write(to: Self.fileURL(editing), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        slots[editing]?.image = decoded
-        setMode(.custom)
-        update(layout: layout, scrim: scrim)
+        try imageData.write(to: Self.fileURL(scheme), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        slots[scheme]?.image = decoded
+        setMode(.custom, for: scheme)
+        update(layout: layout, scrim: scrim, for: scheme)
     }
 
+    /// Layout and scrim of the editing slot (外观 → 壁纸遮罩强度 changes the wallpaper showing now).
     func update(layout: WallpaperLayout, scrim: Double) {
-        let keys = Keys(editing)
+        update(layout: layout, scrim: scrim, for: editing)
+    }
+
+    func update(layout: WallpaperLayout, scrim: Double, for scheme: WallpaperScheme) {
+        let keys = Keys(scheme)
         // A fresh install has no stored mode for the bundled default; without one, `load` treats the next launch as
         // first launch again and ignores the saved layout and scrim.
-        if defaults.string(forKey: keys.mode) == nil, let mode = slots[editing]?.mode { setMode(mode) }
+        if defaults.string(forKey: keys.mode) == nil, let mode = slots[scheme]?.mode { setMode(mode, for: scheme) }
         let clamped = min(Self.scrimRange.upperBound, max(Self.scrimRange.lowerBound, scrim))
-        slots[editing]?.layout = layout
-        slots[editing]?.scrim = clamped
+        slots[scheme]?.layout = layout
+        slots[scheme]?.scrim = clamped
         defaults.set(layout.focusX, forKey: keys.focusX)
         defaults.set(layout.focusY, forKey: keys.focusY)
         defaults.set(layout.zoom, forKey: keys.zoom)
@@ -166,26 +175,31 @@ struct WallpaperSlot {
 
     /// Deletes the editing slot's custom image and shows its bundled default (or the plain backdrop).
     func restoreDefault() {
-        try? FileManager.default.removeItem(at: Self.fileURL(editing))
-        if let bundled = Self.bundledImage(editing) {
-            slots[editing]?.image = bundled
-            setMode(.bundled)
-            update(layout: Self.bundledLayout(editing), scrim: Self.defaultScrim)
+        let scheme = editing
+        try? FileManager.default.removeItem(at: Self.fileURL(scheme))
+        if let bundled = Self.bundledImage(scheme) {
+            slots[scheme]?.image = bundled
+            setMode(.bundled, for: scheme)
+            update(layout: Self.bundledLayout(scheme), scrim: Self.defaultScrim, for: scheme)
         } else {
-            usePlainBackdrop()
+            usePlainBackdrop(for: scheme)
         }
     }
 
     /// Plain designed backdrop for the editing slot; deletes its custom image.
     func usePlainBackdrop() {
-        try? FileManager.default.removeItem(at: Self.fileURL(editing))
-        slots[editing]?.image = nil
-        setMode(.plain)
+        usePlainBackdrop(for: editing)
     }
 
-    private func setMode(_ mode: WallpaperMode) {
-        slots[editing]?.mode = mode
-        defaults.set(mode.rawValue, forKey: Keys(editing).mode)
+    private func usePlainBackdrop(for scheme: WallpaperScheme) {
+        try? FileManager.default.removeItem(at: Self.fileURL(scheme))
+        slots[scheme]?.image = nil
+        setMode(.plain, for: scheme)
+    }
+
+    private func setMode(_ mode: WallpaperMode, for scheme: WallpaperScheme) {
+        slots[scheme]?.mode = mode
+        defaults.set(mode.rawValue, forKey: Keys(scheme).mode)
     }
 
     private static func bundledURL(_ scheme: WallpaperScheme) -> URL? {
