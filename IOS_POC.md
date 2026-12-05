@@ -12,6 +12,8 @@
 
 验证：[Actions 46891006734](https://github.com/7869123/ios/actions/runs/46891006734)（源 `c3852ce`）core-linux 与 poc-sdk 的 PoC `swift test` 各 24 项通过（含新增 10 项），poc-sdk 的 xcodegen、模拟器 build、iphoneos Release Archive 与未签名 PoC IPA 成功，改动文件无新警告。实际触发时序仍需 iOS 27 真机验证（清单 15.22、15.23）。
 
+补充（2026-12-05，UTC−5；保留上述三项修正，只补一种顺序）：**停录失败后系统确认迟到**。原先 `stopCapture()` 报错且系统尚未确认时，ScreenAudioProbe 与 PoCSession 都停在释放失败；之后迟到的 `stream(_:didStopWithError:)` 虽被 `CaptureStopLedger` 记录，却因生命周期不再接受该会话被忽略，用户必须再点一次「停止」。现由 `ProbeLifecycle.finishFailedRelease` 判断：确认按会话 + 流身份匹配当前流、且采集处于释放失败时，自动重试一次释放（账本已记系统停止，跳过 `stopCapture()`，直接成功），再经终止回调让 PoCSession 完成自己的释放（采集已停止即成功）；采集一行恢复「已停止；无真机结论」，若第四行是「系统资源释放返回错误；…」则换回「音频中断、路由变化或媒体服务重置；已停止，请手动重新授权」。旧流 / 旧会话的确认不影响新流；确认到达时仍在停止中（含 `stopCapture()` 在途）或运行中，沿用原逻辑，不重复释放。新增可移植测试 4 项（CaptureOwnershipTests 3 项、ProbeLifecycleTests 1 项）。本补充源码尚未编译，未运行 CI（需所有者同意后手动触发），真机未验证。
+
 ## 最新：本批 SDK / Archive / 未签名 IPA 通过，真机未验证
 
 被测源 `05508ba`，[42739095920](https://github.com/7869123/ios/actions/runs/42739095920) completed / success，poc-sdk job 129575894124。Xcode 27.1（27A9275）、iOS 27.1：xcodegen=0、模拟器 build=0、iphoneos Release Archive=0，Archive 确认 -swift-version 6。可移植生命周期 14 通过/0 跳过/0 失败，未签名 PoC IPA 打包和 13 项预安装检查成功。

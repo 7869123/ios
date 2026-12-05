@@ -188,7 +188,18 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
                                streamAlreadyStopped: Bool = false) async {
         // Record the system's termination of this exact stream in every phase (also while starting or stopping), so
         // neither a late startCapture result nor the stop state can hide it. An older stream no longer matches.
-        if streamAlreadyStopped, let source { stopLedger.systemDidStop(stream: source, session: session) }
+        var confirmed = false
+        if streamAlreadyStopped, let source { confirmed = stopLedger.systemDidStop(stream: source, session: session) }
+        // stopCapture failed earlier (releaseFailed) and the system now confirms this exact stream stopped: finish the
+        // release without another user stop. The ledger skips stopCapture for a confirmed stream, so the retry
+        // succeeds and shows the ordinary stopped state. Other phases fall through to the existing handling.
+        let lateNotify = onTermination
+        if await lifecycle.finishFailedRelease(session, systemConfirmed: confirmed, release: { [self] in await release() }) {
+            guard lifecycle.revision == session else { return }
+            // PoCSession finishes its own failed release now that capture is stopped.
+            await lateNotify?()
+            return
+        }
         guard lifecycle.accepts(session), source == nil || source == stream.map(ObjectIdentifier.init) else { return }
         let notify = onTermination
         await stop()

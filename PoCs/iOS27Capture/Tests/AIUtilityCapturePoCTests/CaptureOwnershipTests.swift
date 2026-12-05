@@ -213,6 +213,165 @@ private final class StreamToken {}
     withExtendedLifetime((old, new)) {}
 }
 
+// MARK: - Late system confirmation after a failed stop
+
+/// Composes ProbeLifecycle and CaptureStopLedger the way ScreenAudioProbe does: `release()` mirrors its release
+/// (stopCapture only when the ledger still owes it) and `systemStopped` mirrors its terminate for
+/// stream(_:didStopWithError:). `stopCaptureFails` stands in for stopCapture() throwing.
+@MainActor private final class CaptureModel {
+    let lifecycle = ProbeLifecycle()
+    private(set) var ledger = CaptureStopLedger()
+    private var streams: [StreamToken] = [] // Keeps every stream identity alive and distinct.
+    var stopCaptureFails = false
+    /// Suspends the next stopCapture call while it is in flight.
+    var pauseDuringStopCall: Pause?
+    private(set) var releases = 0
+    private(set) var stopCalls = 0
+
+    /// A new session whose stream started.
+    func start() -> (session: UInt64, stream: ObjectIdentifier)? {
+        guard let session = lifecycle.begin() else { return nil }
+        let token = StreamToken()
+        streams.append(token)
+        let stream = ObjectIdentifier(token)
+        ledger.attach(stream: stream, session: session)
+        ledger.didStart(stream: stream, session: session)
+        lifecycle.didStart(session)
+        return (session, stream)
+    }
+    func release() async -> Bool {
+        releases += 1
+        if ledger.needsStopCall {
+            stopCalls += 1
+            if let pause = pauseDuringStopCall {
+                pauseDuringStopCall = nil
+                await pause.wait()
+            }
+            if stopCaptureFails, !ledger.releasedDespiteStopError { return false }
+        }
+        ledger.detach()
+        return true
+    }
+    func userStop() async -> Bool {
+        await lifecycle.stop { [self] in await release() }
+    }
+    /// True when this confirmation finished a failed release.
+    func systemStopped(_ stream: ObjectIdentifier, session: UInt64) async -> Bool {
+        let confirmed = ledger.systemDidStop(stream: stream, session: session)
+        return await lifecycle.finishFailedRelease(session, systemConfirmed: confirmed) { [self] in await release() }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func lateConfirmationAfterFailedStopFinishesCaptureAndSessionOnce() async throws {
+    let capture = CaptureModel()
+    let owner = ProbeLifecycle() // PoCSession's lifecycle: its release succeeds only once capture is stopped.
+    let ownerSession = try #require(owner.begin())
+    owner.didStart(ownerSession)
+    let current = try #require(capture.start())
+    capture.stopCaptureFails = true
+    var ownerReleases = 0
+    // The user stops; stopCapture throws before the system confirms, so both stay releaseFailed.
+    let stopped = await owner.stop {
+        ownerReleases += 1
+        _ = await capture.userStop()
+        return capture.lifecycle.phase == .idle
+    }
+    #expect(!stopped)
+    #expect(capture.lifecycle.phase == .releaseFailed)
+    #expect(owner.phase == .releaseFailed)
+    #expect(capture.releases == 1)
+    #expect(capture.stopCalls == 1)
+    // The confirmation for this session's stream arrives late: capture finishes once, without stopCapture.
+    let finished = await capture.systemStopped(current.stream, session: current.session)
+    #expect(finished)
+    #expect(capture.lifecycle.phase == .idle)
+    #expect(capture.releases == 2)
+    #expect(capture.stopCalls == 1)
+    // The termination callback then finishes the owner's release without releasing capture again.
+    let ownerFinished = await owner.stop(expected: ownerSession) {
+        ownerReleases += 1
+        return capture.lifecycle.phase == .idle
+    }
+    #expect(ownerFinished)
+    #expect(owner.phase == .idle)
+    #expect(ownerReleases == 2)
+    // A repeated confirmation changes nothing, and both can start again.
+    let repeated = await capture.systemStopped(current.stream, session: current.session)
+    #expect(!repeated)
+    #expect(capture.releases == 2)
+    #expect(capture.lifecycle.begin() != nil)
+    #expect(owner.begin() != nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func olderSessionConfirmationDoesNotFinishCurrentFailedRelease() async throws {
+    let capture = CaptureModel()
+    let old = try #require(capture.start())
+    let oldStopped = await capture.userStop()
+    #expect(oldStopped)
+    let current = try #require(capture.start())
+    // An older stream's confirmation while the newer stream runs does not touch it.
+    let whileRunning = await capture.systemStopped(old.stream, session: old.session)
+    #expect(!whileRunning)
+    #expect(capture.lifecycle.phase == .running)
+    #expect(capture.ledger.needsStopCall)
+    capture.stopCaptureFails = true
+    let failed = await capture.userStop()
+    #expect(!failed)
+    #expect(capture.releases == 2)
+    // Older stream, older session, or the two mixed: the failed release stays failed and nothing is released.
+    for (stream, session) in [(old.stream, old.session), (current.stream, old.session), (old.stream, current.session)] {
+        let finished = await capture.systemStopped(stream, session: session)
+        #expect(!finished)
+    }
+    #expect(capture.lifecycle.phase == .releaseFailed)
+    #expect(capture.releases == 2)
+    #expect(capture.ledger.needsStopCall)
+    #expect(capture.lifecycle.begin() == nil)
+    // The current stream's own confirmation still finishes it.
+    let finished = await capture.systemStopped(current.stream, session: current.session)
+    #expect(finished)
+    #expect(capture.lifecycle.phase == .idle)
+    #expect(capture.releases == 3)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func confirmationOutsideFailedReleaseDoesNotRepeatRelease() async throws {
+    let capture = CaptureModel()
+    // Running: only recorded here; the existing termination path stops it, and stopCapture is skipped.
+    let first = try #require(capture.start())
+    let whileRunning = await capture.systemStopped(first.stream, session: first.session)
+    #expect(!whileRunning)
+    #expect(capture.releases == 0)
+    #expect(capture.lifecycle.phase == .running)
+    let firstStopped = await capture.userStop()
+    #expect(firstStopped)
+    #expect(capture.releases == 1)
+    #expect(capture.stopCalls == 0)
+    // Stopping: the confirmation arrives while stopCapture is in flight and that call then throws.
+    let second = try #require(capture.start())
+    capture.stopCaptureFails = true
+    let pause = Pause()
+    capture.pauseDuringStopCall = pause
+    let stopping = Task { @MainActor in await capture.userStop() }
+    try await waitUntil { pause.isWaiting }
+    #expect(capture.lifecycle.phase == .stopping)
+    let whileStopping = await capture.systemStopped(second.stream, session: second.session)
+    #expect(!whileStopping)
+    #expect(capture.releases == 2)
+    pause.resume()
+    let secondStopped = await stopping.value
+    #expect(secondStopped) // The in-flight release counts the confirmation; no second release.
+    #expect(capture.releases == 2)
+    #expect(capture.stopCalls == 1)
+    #expect(capture.lifecycle.phase == .idle)
+    // Idle: the ledger was detached, so a repeated confirmation is ignored.
+    let afterIdle = await capture.systemStopped(second.stream, session: second.session)
+    #expect(!afterIdle)
+    #expect(capture.releases == 2)
+}
+
 // MARK: - Speech input generation
 
 @Test func olderCaptureGenerationIsRejectedAndCannotDetachTheCurrentOne() {

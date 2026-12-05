@@ -200,3 +200,31 @@ import Testing
     let restarted = try #require(gate.begin())
     #expect(restarted != session)
 }
+
+@Test @MainActor func failedReleaseFinishesOnlyOnConfirmationForCurrentRevision() async throws {
+    let gate = ProbeLifecycle()
+    var releases = 0
+    let running = try #require(gate.begin())
+    gate.didStart(running)
+    // Not in releaseFailed: nothing happens.
+    let whileRunning = await gate.finishFailedRelease(running, systemConfirmed: true) { releases += 1; return true }
+    #expect(!whileRunning)
+    #expect(gate.phase == .running)
+    let failed = await gate.stop { releases += 1; return false }
+    #expect(!failed)
+    #expect(releases == 1)
+    // Unconfirmed, or confirmed for another revision: still blocked, no release.
+    let unconfirmed = await gate.finishFailedRelease(running, systemConfirmed: false) { releases += 1; return true }
+    let otherRevision = await gate.finishFailedRelease(running &+ 1, systemConfirmed: true) { releases += 1; return true }
+    #expect(!unconfirmed && !otherRevision)
+    #expect(releases == 1)
+    #expect(gate.phase == .releaseFailed)
+    // Confirmed for the current revision: one release finishes it; a repeat does nothing.
+    let finished = await gate.finishFailedRelease(running, systemConfirmed: true) { releases += 1; return true }
+    #expect(finished)
+    #expect(gate.phase == .idle)
+    let repeated = await gate.finishFailedRelease(running, systemConfirmed: true) { releases += 1; return true }
+    #expect(!repeated)
+    #expect(releases == 2)
+    #expect(gate.begin() != nil)
+}

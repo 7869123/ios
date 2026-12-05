@@ -47,4 +47,15 @@ final class ProbeLifecycle {
         releaseTask = task
         return await task.value
     }
+    /// The system confirmed, after the release of `revision` had failed, that this session's resource stopped
+    /// (`systemConfirmed` comes from CaptureStopLedger.systemDidStop, which matches both session and stream).
+    /// Retries the release once without another user stop; true only if this call finished it. Any other phase
+    /// keeps the existing handling: a release in flight already sees the confirmation, and an older session never
+    /// matches the current revision.
+    @discardableResult
+    func finishFailedRelease(_ revision: UInt64, systemConfirmed: Bool,
+                             release: @escaping @MainActor () async -> Bool) async -> Bool {
+        guard systemConfirmed, self.revision == revision, phase == .releaseFailed, releaseTask == nil else { return false }
+        return await stop(expected: revision, release: release)
+    }
 }

@@ -64,7 +64,7 @@ import AIUtilityCore
             guard lifecycle.accepts(session) else { throw CancellationError() }
             try pip.prepare()
             observeAudioEvents(session: session)
-            capture.onTermination = { [weak self] in await self?.stop(expected: session, captureAlreadyAttempted: true) }
+            capture.onTermination = { [weak self] in await self?.captureDidTerminate(session: session) }
             capture.presentPicker()
             lifecycle.didStart(session)
         }
@@ -134,6 +134,20 @@ import AIUtilityCore
             translationState = "识别输入队列达到上限，存在丢段；需人工核验"
         }
     }
+    /// Capture ended without a user stop: a system termination, or the system's late confirmation that finished a
+    /// capture release which had failed. Capture release was already attempted, so only a user stop retries a capture
+    /// failure; once capture is stopped this also finishes a failed release of this session without another stop.
+    private func captureDidTerminate(session: UInt64) async {
+        let retriesFailedRelease = lifecycle.revision == session && lifecycle.phase == .releaseFailed
+        await stop(expected: session, captureAlreadyAttempted: true)
+        // The late confirmation completed the release: replace the "stop again" prompt with the ordinary stopped text.
+        if retriesFailedRelease, lifecycle.revision == session, lifecycle.phase == .idle,
+           translationState == PoCSession.releaseFailedState {
+            translationState = PoCSession.audioStoppedState
+        }
+    }
+    private static let audioStoppedState = "音频中断、路由变化或媒体服务重置；已停止，请手动重新授权"
+    private static let releaseFailedState = "系统资源释放返回错误；禁止重新开始，请再次停止或结束 App"
     private func stop(expected: UInt64?, captureAlreadyAttempted: Bool = false) async {
         await lifecycle.stop(expected: expected) { [self] in
             audioObservers.forEach { NotificationCenter.default.removeObserver($0) }
@@ -166,8 +180,8 @@ import AIUtilityCore
                     // No automatic restart or authorization after interruptions/route changes.
                     if self.lifecycle.revision == session {
                         self.translationState = self.lifecycle.phase == .idle
-                            ? "音频中断、路由变化或媒体服务重置；已停止，请手动重新授权"
-                            : "系统资源释放返回错误；禁止重新开始，请再次停止或结束 App"
+                            ? PoCSession.audioStoppedState
+                            : PoCSession.releaseFailedState
                     }
                 }
             }
