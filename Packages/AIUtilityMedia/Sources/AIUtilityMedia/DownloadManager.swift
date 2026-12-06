@@ -73,6 +73,18 @@ public actor DownloadManager {
             }
         }
         try reconcileDeletions(&value, env: env)
+        // Tasks left failed, cancelled or interrupted by a version before per-file saving have no part records,
+        // yet may still own downloaded files (for example the outputs of an earlier completion): list the ones
+        // still present so the row offers them for export.
+        for i in value.tasks.indices where (value.tasks[i].parts ?? []).isEmpty && value.tasks[i].legacyFiles == nil {
+            switch value.tasks[i].state {
+            case .failed, .cancelled, .interrupted: break
+            default: continue
+            }
+            guard let owner = value.ownership[value.tasks[i].id.rawValue.uuidString], !owner.deleting else { continue }
+            let present = owner.files.filter { (try? env.files.locate($0)) != nil }
+            if !present.isEmpty { value.tasks[i].legacyFiles = present }
+        }
         value.revision += 1
         try env.repository.save(value)
         return value
@@ -194,10 +206,11 @@ public actor DownloadManager {
         }
         guard inputs[id] != nil else { throw .notConfigured } // Re-enter sensitive links after restart.
         var next = manifest; next.nextOrdinal += 1
-        if case .completed(let files) = manifest.tasks[index].state, (manifest.tasks[index].parts ?? []).isEmpty {
-            // Completed before per-file saving: no part records. Keep its surviving files exportable if this retry
-            // fails; the retry itself still downloads every file, as before.
-            next.tasks[index].legacyFiles = files.filter { (try? env.files.locate($0)) != nil }
+        if (manifest.tasks[index].parts ?? []).isEmpty, let owner = manifest.ownership[id.rawValue.uuidString], !owner.deleting {
+            // Saved before per-file saving (no part records), whether the task completed or already failed: keep
+            // its surviving files exportable if this retry fails. The retry itself still downloads every file.
+            let present = owner.files.filter { (try? env.files.locate($0)) != nil }
+            next.tasks[index].legacyFiles = present.isEmpty ? nil : present
         }
         next.tasks[index].ordinal = next.nextOrdinal; next.tasks[index].attemptID = UUID()
         next.tasks[index].state = .queued(position: 1); next.tasks[index].updatedAt = Date()

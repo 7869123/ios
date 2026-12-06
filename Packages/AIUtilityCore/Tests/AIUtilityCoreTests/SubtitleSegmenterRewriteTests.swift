@@ -96,3 +96,19 @@ private func transcript(_ id: UUID, _ sequence: UInt64, _ text: String, final: B
     // Without spaces (CJK) each character may be a word: the boundary is not extended.
     #expect(SubtitleSegmenter.confirmedBoundary(committed: "你好", in: "你好世界") == 2)
 }
+
+@Test func segmenterLengthenedFlushedWordDoesNotStartTheNextSegment() throws {
+    // Through the real entry points: a partial flushed at a pause, then the recognizer extends its last word.
+    var segmenter = SubtitleSegmenter(policy: SubtitlePolicy())
+    let id = UUID()
+    #expect(try segmenter.ingest(transcript(id, 1, "Hello world", at: 1)).isEmpty)
+    #expect(segmenter.flush(at: 3) == ["Hello world"])
+    #expect(try segmenter.ingest(transcript(id, 2, "Hello worlds and more", at: 4)).isEmpty)
+    #expect(try segmenter.ingest(transcript(id, 3, "Hello worlds and more.", final: true, at: 5)) == ["and more."])
+    // A word that had already ended is not affected: the next segment starts at the next word.
+    var other = SubtitleSegmenter(policy: SubtitlePolicy())
+    let second = UUID()
+    #expect(try other.ingest(transcript(second, 1, "Good morning", at: 1)).isEmpty)
+    #expect(other.flush(at: 3) == ["Good morning"])
+    #expect(try other.ingest(transcript(second, 2, "Good morning everyone.", final: true, at: 4)) == ["everyone."])
+}

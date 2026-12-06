@@ -40,6 +40,10 @@ struct SubtitleSegmenter: Sendable {
     private var sequence: UInt64 = 0
     private var hypothesis = ""
     private var consumed = 0
+    /// The last emitted segment ended where the hypothesis ended, inside a word ("Hello world" flushed while
+    /// still being spoken). If the recognizer then extends that word ("worlds"), its new letters belong to the
+    /// confirmed word and must not start the next segment.
+    private var openWordAtBoundary = false
     private var lastChanged: TimeInterval = 0
     private var lastTimestamp: TimeInterval = 0
     private var retired: [UUID] = []
@@ -59,7 +63,7 @@ struct SubtitleSegmenter: Sendable {
                 output += drain(stableCount: hypothesis.count, final: true)
                 retire(old)
             }
-            utterance = value.utteranceID; sequence = 0; hypothesis = ""; consumed = 0
+            utterance = value.utteranceID; sequence = 0; hypothesis = ""; consumed = 0; openWordAtBoundary = false
             lastChanged = value.timestamp; lastTimestamp = value.timestamp
         } else if value.sequence <= sequence || value.timestamp < lastTimestamp {
             duplicateEvents += 1; return []
@@ -70,6 +74,7 @@ struct SubtitleSegmenter: Sendable {
                 // Only punctuation, case or a few words inside the confirmed region changed. That region stays
                 // published as is and is never sent again; whatever follows the mapped boundary is new content.
                 hypothesis = value.text; consumed = boundary
+                openWordAtBoundary = boundary == value.text.count && Self.endsInsideWord(Array(value.text), at: boundary)
                 sequence = value.sequence; lastTimestamp = value.timestamp; lastChanged = value.timestamp
                 // A rewritten partial is not stable yet: the next agreeing partial, a flush or the final emits it.
                 guard value.isFinal else { return output }
@@ -90,6 +95,12 @@ struct SubtitleSegmenter: Sendable {
         let common = zip(hypothesis, value.text).prefix(while: { $0.0 == $0.1 }).count
         if hypothesis != value.text { lastChanged = value.timestamp }
         hypothesis = value.text; sequence = value.sequence; lastTimestamp = value.timestamp
+        if openWordAtBoundary {
+            // Letters appended to the confirmed last word stay with it (already published as that word).
+            let characters = Array(value.text)
+            while consumed < characters.count, Self.isSpacedWordCharacter(characters[consumed]) { consumed += 1 }
+            openWordAtBoundary = consumed == characters.count && Self.endsInsideWord(characters, at: consumed)
+        }
         output += drain(stableCount: value.isFinal ? hypothesis.count : common, final: value.isFinal)
         if value.isFinal {
             retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0
@@ -128,6 +139,9 @@ struct SubtitleSegmenter: Sendable {
             let piece = characters[consumed..<boundary].drop(while: { $0.isWhitespace || Self.closingPunctuation.contains($0) })
             let text = String(piece).trimmingCharacters(in: .whitespacesAndNewlines)
             consumed = boundary
+            // Only a cut at the very end of the hypothesis can be a word still being spoken. A cut at a full window
+            // inside longer text is a forced split whose rest is already in the hypothesis and is sent next.
+            openWordAtBoundary = !windowFull && boundary == characters.count && Self.endsInsideWord(characters, at: boundary)
             // A punctuation-only remainder (for example a final that only adds "!") is not a new subtitle.
             if text.contains(where: { Self.isComparable($0) }) { output.append(text) }
         }
@@ -140,6 +154,11 @@ struct SubtitleSegmenter: Sendable {
     /// Characters that carry content. Whitespace and punctuation are ignored when matching a rewritten prefix.
     private static func isComparable(_ character: Character) -> Bool {
         !character.isWhitespace && !character.isPunctuation
+    }
+
+    /// True when the character before `index` belongs to a word of a script that uses spaces.
+    private static func endsInsideWord(_ characters: [Character], at index: Int) -> Bool {
+        index > 0 && index <= characters.count && isSpacedWordCharacter(characters[index - 1])
     }
 
     /// Letters, digits and apostrophes of scripts that separate words with spaces (below the CJK blocks).

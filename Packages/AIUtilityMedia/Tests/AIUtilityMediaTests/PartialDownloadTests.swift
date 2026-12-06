@@ -154,6 +154,27 @@ struct PartialDownloadTests {
         try await restored.shutdown()
     }
 
+    @Test func legacyTaskThatAlreadyFailedOffersItsSurvivingFiles() async throws {
+        let h = try Harness(resolvers: [FixtureResolver(.x, count: 3)]); defer { try? h.cleanup() }
+        let manager = try h.manager(), job = try await manager.enqueue(link: post)
+        let files = try await waitFor(manager, id: job.id).files
+        let lost = try await manager.fileURL(for: files[2])
+        try await manager.shutdown()
+        // As a version before per-file saving left it: the task failed later (for example its retry), it has no
+        // part records, and it still owns the files of its earlier completion, one of which is gone.
+        var legacy = try h.store.load()
+        for index in legacy.tasks.indices {
+            legacy.tasks[index].parts = nil; legacy.tasks[index].partTotal = nil; legacy.tasks[index].state = .failed(.network)
+        }
+        try h.store.save(legacy)
+        try FileManager.default.removeItem(at: lost)
+        let restored = try h.manager()
+        let parts = try #require(await queueSnapshot(restored).tasks.first?.parts)
+        #expect(parts.files == [files[0], files[1]] && parts.completed == 0 && parts.total == nil)
+        for file in parts.files { #expect(FileManager.default.fileExists(atPath: try await restored.fileURL(for: file).path)) }
+        try await restored.shutdown()
+    }
+
     @Test func completedTaskWithLostFileRetriesOnlyThatPart() async throws {
         let h = try Harness(resolvers: [FixtureResolver(.x, count: 2)]); defer { try? h.cleanup() }
         let manager = try h.manager(), job = try await manager.enqueue(link: post)
