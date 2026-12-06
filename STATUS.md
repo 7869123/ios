@@ -1,6 +1,8 @@
 # AIUtility 开发状态
 
-## 最新（Claude，2026-12-06）：复核 f5e7779 / 91ad6ea 的修正（按所有者要求暂不跑 CI）
+## 最新（Claude，2026-12-06）：复核 f5e7779 / 91ad6ea 的修正，build_apple 通过并合并 main
+
+- 验证：[Actions 47629649399](https://github.com/7869123/ios/actions/runs/47629649399)（源 `1208a5a`，build_apple）core-linux、apple、app（编译、Release 归档、未签名 IPA）全部通过；这次没有重新截图。
 
 - P1 泄漏检测：网页 WebRTC 的 6 秒超时不再当成「完成」。新增公开类型 `WebRTCGathering`（候选 + 是否收集完）与 `LeakObservations.webRTCComplete`，`LeakCheckRunner.run(webRTC:)` 的闭包改为返回 `WebRTCGathering?`；超时时这一项是「证据不足」，超时前已发现的异常仍计入。详细数据的 WebRTC 组多一行「收集」。新增 2 项测试。
 - P2 批量下载：逐文件保存之前保存的多文件任务——升级前就已失败 / 取消 / 中断的（启动时找回），以及丢文件后重试又失败的——仍拥有且仍在的文件（`legacyFiles`）可「导出已完成」；行内显示「已保存 N 个文件」。新增 2 项测试。
