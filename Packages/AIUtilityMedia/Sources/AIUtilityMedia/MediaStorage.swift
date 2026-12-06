@@ -18,10 +18,15 @@ struct StoredTask: Codable, Sendable {
     var parts: [StoredPart]? = nil
     /// Number of parts in the latest resolution; absent until resolved and in older manifests.
     var partTotal: Int? = nil
+    /// Surviving files of a task that completed before per-file saving (no part records) and is being retried:
+    /// they stay exportable if the retry fails. Cleared on completion and when the files are deleted.
+    var legacyFiles: [DownloadedFile]? = nil
     var partSummary: DownloadParts? {
         let saved = parts ?? []
-        guard !saved.isEmpty || partTotal != nil else { return nil }
-        return DownloadParts(completed: saved.count, total: partTotal, files: saved.flatMap(\.files))
+        let partFiles = saved.flatMap(\.files)
+        let extra = (legacyFiles ?? []).filter { file in !partFiles.contains(file) }
+        guard !saved.isEmpty || partTotal != nil || !extra.isEmpty else { return nil }
+        return DownloadParts(completed: saved.count, total: partTotal, files: partFiles + extra)
     }
     func snapshot(revision: UInt64, title: String?) -> DownloadSnapshot {
         DownloadSnapshot(id: id, source: source, title: title ?? DownloadSnapshot.genericTitle, state: state, attemptID: attemptID,

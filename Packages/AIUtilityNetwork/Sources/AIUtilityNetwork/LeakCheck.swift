@@ -53,6 +53,14 @@ public struct TunnelState: Sendable, Equatable {
     #endif
 }
 
+/// What the web view's WebRTC gathering produced.
+public struct WebRTCGathering: Sendable, Equatable {
+    public let candidates: [ICECandidate]
+    /// True when the page saw the end of candidate gathering; false when it reported what it had at its time limit.
+    public let complete: Bool
+    public init(candidates: [ICECandidate], complete: Bool) { self.candidates = candidates; self.complete = complete }
+}
+
 /// Everything one leak check observed; addresses only, no page content.
 public struct LeakObservations: Sendable, Equatable {
     public var tunnel: TunnelState
@@ -62,14 +70,19 @@ public struct LeakObservations: Sendable, Equatable {
     public var stun: [String: STUN.Endpoint?]
     /// Server-reflexive / host candidates from the web view's WebRTC (nil: WebRTC unavailable or blocked).
     public var webRTC: [ICECandidate]?
+    /// False when the page's gathering hit its time limit: the candidates are what it had by then, so a missing
+    /// address proves nothing (an address it did see still counts).
+    public var webRTCComplete: Bool
     /// DNS resolver per query name (nil: no answer).
     public var dns: [String: DNSWhoami.Answer?]
     /// Geo of every address involved, by address.
     public var geo: [String: IPGeo]
 
     public init(tunnel: TunnelState, egress: [EgressObservation.Source: EgressObservation?] = [:], stun: [String: STUN.Endpoint?] = [:],
-                webRTC: [ICECandidate]? = nil, dns: [String: DNSWhoami.Answer?] = [:], geo: [String: IPGeo] = [:]) {
-        self.tunnel = tunnel; self.egress = egress; self.stun = stun; self.webRTC = webRTC; self.dns = dns; self.geo = geo
+                webRTC: [ICECandidate]? = nil, webRTCComplete: Bool = true, dns: [String: DNSWhoami.Answer?] = [:],
+                geo: [String: IPGeo] = [:]) {
+        self.tunnel = tunnel; self.egress = egress; self.stun = stun; self.webRTC = webRTC; self.webRTCComplete = webRTCComplete
+        self.dns = dns; self.geo = geo
     }
 }
 
@@ -189,6 +202,7 @@ public enum LeakAnalysis {
     static func unfinishedUDPProbes(_ o: LeakObservations) -> [String] {
         var unfinished = STUN.servers.map { $0.name }.filter { name in (o.stun[name] ?? nil) == nil }
         if o.webRTC == nil { unfinished.append("网页 WebRTC") }
+        else if !o.webRTCComplete { unfinished.append("网页 WebRTC（到时限仍没有收集完）") }
         return unfinished
     }
 
@@ -332,16 +346,18 @@ public struct LeakCheckRunner: Sendable {
     public let egress: EgressLookup
     public init(egress: EgressLookup = EgressLookup(fetch: EgressLookup.urlSessionFetch)) { self.egress = egress }
 
-    public func run(webRTC: @escaping @Sendable () async -> [ICECandidate]?) async throws(NetworkToolError) -> LeakObservations {
+    public func run(webRTC: @escaping @Sendable () async -> WebRTCGathering?) async throws(NetworkToolError) -> LeakObservations {
         var observations = LeakObservations(tunnel: TunnelState.current())
         async let egressResults = egress.observe()
         async let stunResults = Self.stunAll()
         async let dnsResults = Self.dnsAll()
-        async let candidates = webRTC()
+        async let gathering = webRTC()
         observations.egress = await egressResults
         observations.stun = await stunResults
         observations.dns = await dnsResults
-        observations.webRTC = await candidates
+        let gathered = await gathering
+        observations.webRTC = gathered?.candidates
+        observations.webRTCComplete = gathered?.complete ?? false
         if Task.isCancelled { throw .cancelled }
 
         var addresses = Set<String>()

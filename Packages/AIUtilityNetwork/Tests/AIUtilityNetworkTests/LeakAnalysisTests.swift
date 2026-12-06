@@ -212,6 +212,24 @@ struct LeakAnalysisTests {
         #expect(LeakAnalysis.verdict(o) == .inconclusive)
     }
 
+    @Test func webRTCThatTimedOutIsNotClear() {
+        // The page reported at its 6 s limit: what it had matches, but gathering never finished.
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP),
+                                 webRTC: [], webRTCComplete: false, dns: allDNS("203.0.113.53"), geo: geo)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("到时限仍没有收集完") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func webRTCAnomalyFoundBeforeTheTimeoutStillCounts() {
+        let leak = ICECandidate("candidate:1 1 udp 1677729535 \(homeIP) 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP),
+                                 webRTC: [leak].compactMap { $0 }, webRTCComplete: false, dns: allDNS("203.0.113.53"), geo: geo)
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.warning])
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
     @Test func oneDNSNameFailingIsNotClear() {
         var dns = allDNS("203.0.113.53")
         dns.updateValue(nil, forKey: DNSWhoami.names[2])

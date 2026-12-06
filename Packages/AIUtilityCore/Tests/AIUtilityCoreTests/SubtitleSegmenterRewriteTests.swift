@@ -87,3 +87,12 @@ private func transcript(_ id: UUID, _ sequence: UInt64, _ text: String, final: B
     #expect(SubtitleSegmenter.confirmedBoundary(committed: "Hello world.", in: "Hello, world! Next") == 14)
     #expect(SubtitleSegmenter.confirmedBoundary(committed: "Hello world.", in: "Hello") == nil)
 }
+
+@Test func segmenterBoundaryDoesNotSplitTheLastConfirmedWord() {
+    // A lengthened or respelled last word stays on the confirmed side; the next segment starts at a word.
+    #expect(SubtitleSegmenter.confirmedBoundary(committed: "Hello world", in: "Hello worlds and more") == 13)
+    #expect(SubtitleSegmenter.confirmedBoundary(committed: "We", in: "We'll go") == 6)
+    #expect(SubtitleSegmenter.confirmedBoundary(committed: "We go", in: "we goo now") == 7)
+    // Without spaces (CJK) each character may be a word: the boundary is not extended.
+    #expect(SubtitleSegmenter.confirmedBoundary(committed: "你好", in: "你好世界") == 2)
+}

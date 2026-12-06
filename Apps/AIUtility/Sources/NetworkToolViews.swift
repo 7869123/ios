@@ -317,10 +317,11 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
 /// No page is loaded from the network: the HTML is inline, and only the two STUN servers are contacted.
 @MainActor final class WebRTCProbe: NSObject, WKScriptMessageHandler {
     private var webView: WKWebView?
-    private var continuation: CheckedContinuation<[ICECandidate]?, Never>?
+    private var continuation: CheckedContinuation<WebRTCGathering?, Never>?
 
-    /// nil: WebRTC is not available in the web view (or it failed before gathering).
-    static func gather(timeout: TimeInterval = 8) async -> [ICECandidate]? {
+    /// nil: WebRTC is not available in the web view (or it failed before gathering, or the page never answered).
+    /// `complete` is false when the page reported at its own 6 s limit instead of at the end of gathering.
+    static func gather(timeout: TimeInterval = 8) async -> WebRTCGathering? {
         let probe = WebRTCProbe()
         return await withTaskCancellationHandler {
             await probe.run(timeout: timeout)
@@ -329,7 +330,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    private func run(timeout: TimeInterval) async -> [ICECandidate]? {
+    private func run(timeout: TimeInterval) async -> WebRTCGathering? {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
             let configuration = WKWebViewConfiguration()
@@ -345,7 +346,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
         }
     }
 
-    fileprivate func finish(_ value: [ICECandidate]?) {
+    fileprivate func finish(_ value: WebRTCGathering?) {
         guard let continuation else { return }
         self.continuation = nil
         // Removing the handler breaks the controller → probe reference; dropping the view ends the page.
@@ -359,11 +360,13 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
         guard message.name == "rtc", let body = message.body as? [String: Any] else { return }
         guard body["ok"] as? Bool == true else { finish(nil); return }
         let lines = (body["candidates"] as? [String] ?? []).prefix(50)
-        finish(lines.compactMap { ICECandidate(String($0.prefix(300))) })
+        // Only an explicit end of gathering counts as complete; a timeout keeps what was found so far.
+        let complete = body["complete"] as? Bool ?? false
+        finish(WebRTCGathering(candidates: lines.compactMap { ICECandidate(String($0.prefix(300))) }, complete: complete))
     }
 
     /// Creates a data channel offer so ICE gathering starts, then reports every candidate line once gathering
-    /// completes (or after 6 s).
+    /// completes (complete: true) or what it has after 6 s (complete: false).
     private static let page = """
     <!doctype html><meta charset="utf-8"><script>
     (async () => {
@@ -372,21 +375,21 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
       let done = false;
       const found = [];
       let pc;
-      const finish = () => {
+      const finish = complete => {
         if (done) return;
         done = true;
         try { pc.close(); } catch (e) {}
-        post({ ok: true, candidates: found });
+        post({ ok: true, complete: complete, candidates: found });
       };
       try {
         pc = new RTCPeerConnection({ iceServers: [
           { urls: "stun:stun.cloudflare.com:3478" }, { urls: "stun:stun.l.google.com:19302" } ] });
         pc.onicecandidate = e => {
-          if (e.candidate && e.candidate.candidate) { found.push(e.candidate.candidate); } else if (!e.candidate) { finish(); }
+          if (e.candidate && e.candidate.candidate) { found.push(e.candidate.candidate); } else if (!e.candidate) { finish(true); }
         };
         pc.createDataChannel("probe");
         await pc.setLocalDescription(await pc.createOffer());
-        setTimeout(finish, 6000);
+        setTimeout(() => finish(false), 6000);
       } catch (e) {
         if (!done) { done = true; post({ ok: false }); }
       }
@@ -531,6 +534,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                     let lan = candidates.filter { $0.kind == .host && !$0.isMDNS }.count
                     row("公网地址", value: addressList(reflexive.map(\.address), o))
                     row("本机地址", value: "用 mDNS 隐藏 \(hidden) 个，直接列出 \(lan) 个")
+                    row("收集", value: o.webRTCComplete ? "已完成" : "6 秒内没有收集完，以上是超时前取到的")
                 } else {
                     row("状态", value: "网页组件没有给出结果（不支持或被禁用）")
                 }

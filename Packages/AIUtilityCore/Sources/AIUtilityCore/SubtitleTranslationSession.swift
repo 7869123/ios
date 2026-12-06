@@ -142,6 +142,12 @@ struct SubtitleSegmenter: Sendable {
         !character.isWhitespace && !character.isPunctuation
     }
 
+    /// Letters, digits and apostrophes of scripts that separate words with spaces (below the CJK blocks).
+    private static func isSpacedWordCharacter(_ character: Character) -> Bool {
+        (character.isLetter || character.isNumber || character == "'" || character == "\u{2019}")
+            && character.unicodeScalars.allSatisfy { $0.value < 0x2E80 }
+    }
+
     /// Maps the confirmed (already emitted) prefix onto a rewritten hypothesis. Returns the Character offset in
     /// `text` where new content starts, or nil when the rewrite changed too much of the confirmed prefix to align
     /// it safely (then the old invalidation rule applies). Comparison is case-insensitive and ignores whitespace
@@ -164,6 +170,13 @@ struct SubtitleSegmenter: Sendable {
             matched += extra
         }
         var boundary = matched == 0 ? 0 : offsets[matched - 1] + 1
+        // The rewrite may have lengthened or respelled the last confirmed word ("world" → "worlds", "We" → "We'll"):
+        // a boundary inside a word moves to the word's end, so no piece of a confirmed word starts the next segment.
+        // Scripts written without spaces (CJK) are not extended: each character can be a word of its own.
+        if boundary > 0 {
+            while boundary < characters.count, isSpacedWordCharacter(characters[boundary - 1]),
+                  isSpacedWordCharacter(characters[boundary]) { boundary += 1 }
+        }
         while boundary < characters.count,
               characters[boundary].isWhitespace || closingPunctuation.contains(characters[boundary]) { boundary += 1 }
         return boundary

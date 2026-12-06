@@ -258,12 +258,17 @@ struct MediaTool: Identifiable {
     /// "已完成 N / M 个文件" for a task with several parts while it is unfinished; nil for single-file tasks and for
     /// finished rows (completed rows list their files in the state text).
     static func partText(_ task: DownloadSnapshot) -> String? {
-        guard let parts = task.parts, let total = parts.total, total > 1 else { return nil }
-        let count = "已完成 \(parts.completed) / \(total) 个文件"
+        guard let parts = task.parts else { return nil }
+        let total = parts.total ?? 0
+        // Files kept from a task completed before per-file saving count too, even when no part is recorded.
+        guard total > 1 || !parts.files.isEmpty else { return nil }
+        // "0 / M" would hide the earlier files that are still exportable, so those are counted on their own.
+        let count = total > 1 && (parts.completed > 0 || parts.files.isEmpty)
+            ? "已完成 \(parts.completed) / \(total) 个文件" : "已保存 \(parts.files.count) 个文件"
         switch task.state {
         case .completed, .duplicate, .deletionIncomplete: return nil
         case .failed, .cancelled, .interrupted:
-            return parts.completed > 0 ? count + "，可先导出；重试只下载未完成的" : count
+            return parts.files.isEmpty ? count : count + "，可先导出；重试只下载未完成的"
         default: return count
         }
     }

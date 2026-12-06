@@ -89,6 +89,7 @@ public actor DownloadManager {
             else { value.ownership[key] = Ownership(files: remaining, deleting: false) }
             if let index = value.tasks.firstIndex(where: { $0.id.rawValue.uuidString == key }) {
                 value.tasks[index].identity = nil; value.tasks[index].parts = nil; value.tasks[index].partTotal = nil
+                value.tasks[index].legacyFiles = nil
                 if remaining.isEmpty { value.tasks.remove(at: index) }
                 else { value.tasks[index].state = .deletionIncomplete(remainingFiles: remaining) }
             }
@@ -193,6 +194,11 @@ public actor DownloadManager {
         }
         guard inputs[id] != nil else { throw .notConfigured } // Re-enter sensitive links after restart.
         var next = manifest; next.nextOrdinal += 1
+        if case .completed(let files) = manifest.tasks[index].state, (manifest.tasks[index].parts ?? []).isEmpty {
+            // Completed before per-file saving: no part records. Keep its surviving files exportable if this retry
+            // fails; the retry itself still downloads every file, as before.
+            next.tasks[index].legacyFiles = files.filter { (try? env.files.locate($0)) != nil }
+        }
         next.tasks[index].ordinal = next.nextOrdinal; next.tasks[index].attemptID = UUID()
         next.tasks[index].state = .queued(position: 1); next.tasks[index].updatedAt = Date()
         try commit(next); broadcast(); schedule()
@@ -269,6 +275,7 @@ public actor DownloadManager {
             if remaining.isEmpty { next.tasks.remove(at: index) }
             else {
                 next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
+                next.tasks[index].legacyFiles = nil
                 next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining)
             }
         }
@@ -515,13 +522,16 @@ public actor DownloadManager {
             next.tasks[index].parts = units.compactMap { other in saved[other.key].map { StoredPart(key: other.key, files: $0) } }
             let owner = id.rawValue.uuidString
             next.ownership[owner] = Ownership(files: (next.ownership[owner]?.files ?? []) + files, deleting: false)
-            if last { next.tasks[index].state = .completed(files: units.flatMap { saved[$0.key] ?? [] }) }
+            if last {
+                next.tasks[index].state = .completed(files: units.flatMap { saved[$0.key] ?? [] }); next.tasks[index].legacyFiles = nil
+            }
             try commit(next); broadcast()
         }
         if pending.isEmpty {
             // Every part was already saved (only reachable through a retry): completion needs no new files.
             guard isCurrent(id, attempt), let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { throw MediaError.cancelled }
             next = manifest; next.tasks[index].state = .completed(files: units.flatMap { saved[$0.key] ?? [] })
+            next.tasks[index].legacyFiles = nil
             try commit(next); broadcast()
         }
         // Part folders were moved out; only the emptied attempt folder is left in Caches.

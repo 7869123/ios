@@ -128,6 +128,32 @@ struct PartialDownloadTests {
         try await restored.shutdown()
     }
 
+    @Test func legacyCompletedTaskKeepsSurvivingFilesExportableWhenRetryFails() async throws {
+        // Three files the first time, then the retry saves /0.png again and fails on /1.png.
+        let h = try Harness(steps: [.success, .success, .success, .success, .fail(.notFound)],
+                            resolvers: [FixtureResolver(.x, count: 3)])
+        defer { try? h.cleanup() }
+        let manager = try h.manager(), job = try await manager.enqueue(link: post)
+        let files = try await waitFor(manager, id: job.id).files
+        #expect(files.count == 3)
+        try await manager.shutdown()
+        // Completed before per-file saving: no part records.
+        var legacy = try h.store.load()
+        for index in legacy.tasks.indices { legacy.tasks[index].parts = nil; legacy.tasks[index].partTotal = nil }
+        try h.store.save(legacy)
+        let restored = try h.manager()
+        try FileManager.default.removeItem(at: try await restored.fileURL(for: files[2]))
+        #expect(try await restored.enqueue(link: post).disposition == .retryRequired)
+        try await restored.retry(job.id)
+        #expect(try await waitFor(restored, id: job.id) == .failed(.notFound))
+        let parts = try #require(await queueSnapshot(restored).tasks.first?.parts)
+        // The surviving old copies of files 0 and 1 stay exportable next to the part saved by the failed retry.
+        #expect(parts.files.contains(files[0]) && parts.files.contains(files[1]) && !parts.files.contains(files[2]))
+        #expect(parts.completed == 1 && parts.files.count == 3)
+        for file in parts.files { #expect(FileManager.default.fileExists(atPath: try await restored.fileURL(for: file).path)) }
+        try await restored.shutdown()
+    }
+
     @Test func completedTaskWithLostFileRetriesOnlyThatPart() async throws {
         let h = try Harness(resolvers: [FixtureResolver(.x, count: 2)]); defer { try? h.cleanup() }
         let manager = try h.manager(), job = try await manager.enqueue(link: post)
