@@ -67,9 +67,11 @@ struct CaptureStopLedger: Equatable {
     private(set) var stream: ObjectIdentifier?
     private(set) var started = false
     private(set) var systemStopped = false
+    /// Our stopCapture returned successfully, possibly after its wait had timed out.
+    private(set) var stopReturned = false
 
     mutating func attach(stream: ObjectIdentifier, session: UInt64) {
-        self.stream = stream; self.session = session; started = false; systemStopped = false
+        self.stream = stream; self.session = session; started = false; systemStopped = false; stopReturned = false
     }
     /// startCapture returned successfully. A late success never hides an earlier system termination.
     mutating func didStart(stream: ObjectIdentifier, session: UInt64) {
@@ -83,11 +85,20 @@ struct CaptureStopLedger: Equatable {
         systemStopped = true
         return true
     }
-    /// stopCapture is called only for a stream that started and that the system has not already stopped.
-    var needsStopCall: Bool { stream != nil && started && !systemStopped }
+    /// A stopCapture call for this exact stream returned without error. A late return for an older stream (or
+    /// session) never marks a newer one.
+    @discardableResult
+    mutating func stopCallDidSucceed(stream: ObjectIdentifier, session: UInt64) -> Bool {
+        guard matches(stream, session) else { return false }
+        stopReturned = true
+        return true
+    }
+    /// stopCapture is called only for a stream that started, that the system has not already stopped, and whose
+    /// earlier stopCapture has not already returned successfully.
+    var needsStopCall: Bool { stream != nil && started && !systemStopped && !stopReturned }
     /// A stopCapture error still counts as released once the system confirmed this stream's termination.
     var releasedDespiteStopError: Bool { stream != nil && systemStopped }
-    mutating func detach() { stream = nil; session = nil; started = false; systemStopped = false }
+    mutating func detach() { stream = nil; session = nil; started = false; systemStopped = false; stopReturned = false }
 
     private func matches(_ stream: ObjectIdentifier, _ session: UInt64) -> Bool {
         self.stream == stream && self.session == session

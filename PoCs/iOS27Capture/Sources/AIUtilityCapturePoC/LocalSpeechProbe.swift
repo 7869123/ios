@@ -26,117 +26,40 @@ private struct OwnedAudioSample: @unchecked Sendable {
     }
 }
 
-/// One bounded queue for normal delivery and rollover. A single worker submits FIFO audio.
-/// The lock covers one Speech append, not the entire backlog, so stop can detach between packets.
+/// Speech input for the current recognition request. The ordering rules (bounded queue, rollover, request end mark,
+/// capture generation) live in the portable SealableAudioDelivery; this type only validates CoreMedia packets.
 final class SpeechAudioSink: @unchecked Sendable {
-    private let lock = NSLock()
-    private let delivery = DispatchQueue(label: "com.aiutility.poc.speech-delivery")
-    private var request: SFSpeechAudioBufferRecognitionRequest?
-    private var requestToken: UUID?
-    private var buffer = AudioRolloverBuffer<OwnedAudioSample>()
-    private var format: CMFormatDescription?
-    private var worker: UUID?
-    private var captureGate = CaptureGenerationGate()
+    private let core = SealableAudioDelivery<SFSpeechAudioBufferRecognitionRequest, OwnedAudioSample, CMFormatDescription>(
+        label: "com.aiutility.poc.speech-delivery",
+        formatsMatch: { CMFormatDescriptionEqual($0, otherFormatDescription: $1) },
+        deliver: { request, owned in request.appendAudioSampleBuffer(owned.sample) })
 
     /// The capture probe attaches each new stream; packets from an older stream are dropped from then on.
-    func attachCapture() -> UUID {
-        lock.lock(); defer { lock.unlock() }
-        return captureGate.attach()
-    }
-    func detachCapture(_ id: UUID) {
-        lock.lock(); defer { lock.unlock() }
-        captureGate.detach(id)
-    }
-
-    func install(_ value: SFSpeechAudioBufferRecognitionRequest) -> UUID? {
-        lock.lock(); defer { lock.unlock() }
-        if buffer.phase == .stopped { buffer.start(); format = nil }
-        else {
-            guard let session = buffer.session, buffer.resume(session: session) else { return nil }
-        }
-        let token = UUID(); requestToken = token
-        request = value; scheduleLocked(); return token
-    }
+    func attachCapture() -> UUID { core.attachCapture() }
+    func detachCapture(_ id: UUID) { core.detachCapture(id) }
+    func install(_ value: SFSpeechAudioBufferRecognitionRequest) -> UUID? { core.install(value) }
     @discardableResult func beginRollover(requestToken expected: UUID? = nil) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return beginRolloverLocked(requestToken: expected)
+        core.beginRollover(requestToken: expected)
     }
-    /// Speech may invoke a result handler during append; never wait on its delivery lock there.
-    /// If the lock is occupied, the revision-checked main-actor callback performs the transition.
-    func sealFromCallback(requestToken: UUID) {
-        guard lock.try() else { return }
-        defer { lock.unlock() }
-        _ = beginRolloverLocked(requestToken: requestToken)
-    }
-    private func beginRolloverLocked(requestToken expected: UUID?) -> Bool {
-        guard let requestToken, expected == nil || requestToken == expected else { return false }
-        if buffer.phase == .buffering { return true }
-        guard let session = buffer.session, buffer.beginRollover(session: session) else { return false }
-        request = nil; return true
-    }
-    func stop() {
-        lock.lock(); defer { lock.unlock() }
-        request = nil; requestToken = nil; format = nil
-        if let session = buffer.session { buffer.stop(session: session) }
-    }
-    func snapshot() -> AudioRolloverSnapshot {
-        lock.lock(); defer { lock.unlock() }; return buffer.snapshot()
-    }
+    /// Speech may invoke a result handler during append; this never waits on the delivery lock, and the end mark
+    /// stops delivery to that request before the next packet.
+    func sealFromCallback(requestToken: UUID) { core.sealFromCallback(requestToken: requestToken) }
+    func stop() { core.stop() }
+    func snapshot() -> AudioRolloverSnapshot { core.snapshot() }
     func append(_ buffer: CMSampleBuffer, capture: UUID) {
-        lock.lock(); defer { lock.unlock() }
-        // First check: an older stream's packets, format-compatible or not, never reach format or timestamp
-        // validation, so they cannot change this session's queue, delivery or failure state.
-        guard captureGate.accepts(capture) else { return }
-        guard let session = self.buffer.session,
-              self.buffer.phase == .live || self.buffer.phase == .buffering else { return }
-        guard CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer),
-              let description = CMSampleBufferGetFormatDescription(buffer),
-              let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
-              audio.mFormatID == kAudioFormatLinearPCM, audio.mSampleRate.isFinite,
-              (8000...192000).contains(audio.mSampleRate), (1...2).contains(audio.mChannelsPerFrame),
-              CMSampleBufferGetNumSamples(buffer) > 0,
-              let block = CMSampleBufferGetDataBuffer(buffer) else {
-            self.buffer.reject(.invalidPacket, session: session); request = nil; return
-        }
-        if let format, !CMFormatDescriptionEqual(description, otherFormatDescription: format) {
-            self.buffer.reject(.formatChanged, session: session); request = nil; return
-        }
-        do {
-            try self.buffer.enqueue(session: session, byteCount: CMBlockBufferGetDataLength(block),
+        core.append(capture: capture) { () -> InspectedAudioPacket<CMFormatDescription, OwnedAudioSample>? in
+            guard CMSampleBufferIsValid(buffer), CMSampleBufferDataIsReady(buffer),
+                  let description = CMSampleBufferGetFormatDescription(buffer),
+                  let audio = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee,
+                  audio.mFormatID == kAudioFormatLinearPCM, audio.mSampleRate.isFinite,
+                  (8000...192000).contains(audio.mSampleRate), (1...2).contains(audio.mChannelsPerFrame),
+                  CMSampleBufferGetNumSamples(buffer) > 0,
+                  let block = CMSampleBufferGetDataBuffer(buffer) else { return nil }
+            let bytes = CMBlockBufferGetDataLength(block)
+            return InspectedAudioPacket(format: description, byteCount: bytes,
                 presentationTime: CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(buffer)),
-                duration: Double(CMSampleBufferGetNumSamples(buffer)) / audio.mSampleRate, formatID: 1) {
-                    try OwnedAudioSample.copy(buffer, block: block, format: description, bytes: CMBlockBufferGetDataLength(block))
-                }
-            self.format = description
-            scheduleLocked()
-        } catch { request = nil } // The bounded queue retains a safe failure code, never raw audio/errors.
-    }
-    private func scheduleLocked() {
-        guard worker == nil, request != nil, let session = buffer.session, buffer.phase == .live,
-              buffer.snapshot().queuedPackets > 0 else { return }
-        let id = UUID(); worker = id
-        delivery.async { [weak self] in
-            guard let self else { return }
-            self.drain(worker: id, session: session)
-        }
-    }
-    private func drain(worker id: UUID, session: UUID) {
-        while true {
-            let again = autoreleasepool { () -> Bool in
-                lock.lock(); defer { lock.unlock() }
-                guard worker == id else { return false }
-                guard buffer.session == session, buffer.phase == .live, let request else {
-                    worker = nil
-                    scheduleLocked() // A queued old worker may wake after a newer session starts.
-                    return false
-                }
-                guard let packet = buffer.takeNext(session: session) else {
-                    worker = nil; return false
-                }
-                request.appendAudioSampleBuffer(packet.payload.sample)
-                return true
-            }
-            if !again { return }
+                duration: Double(CMSampleBufferGetNumSamples(buffer)) / audio.mSampleRate,
+                makePayload: { try OwnedAudioSample.copy(buffer, block: block, format: description, bytes: bytes) })
         }
     }
 }
@@ -152,18 +75,27 @@ final class SpeechAudioSink: @unchecked Sendable {
     }
     @Published public private(set) var caption = "等待系统音频"
     @Published public private(set) var state = "未验证"
+    private static let stoppedState = "已停止；无真机结论"
+    private static let stoppingState = "正在停止；等待识别任务确认结束"
+    private static let unconfirmedStopState = "识别任务 2 秒内未确认结束；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
     let sink = SpeechAudioSink()
     private var recognizer: SFSpeechRecognizer?
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var revision = 0
     private var requestRevision = 0
-    private var draining: SFSpeechRecognitionTask?
+    /// Ended tasks not yet confirmed completed (stopped ones, and one replaced by a rollover after its final result).
+    private var draining: [SFSpeechRecognitionTask] = []
     private var rotationTask: Task<Void, Never>?
     private var rolloverTask: Task<Void, Never>?
     private var epoch = UUID()
     private var sequence: UInt64 = 0
-    private var lastText = ""
+    /// Final result, failure and our end of the current request, recorded apart from any other request.
+    private var requestLedger = SpeechRequestLedger()
+    /// The caption belongs to one start; stop and the next start return it to the placeholder.
+    private var captionText = SessionScopedText<Int>(placeholder: "等待系统音频")
+    /// Requests in this start that a rollover ended without a final result while partial text was pending.
+    private var interruptedSegments = 0
     private var finalSent = false
     private var rolling = false
     private var sessionBegan = ContinuousClock().now
@@ -180,6 +112,8 @@ final class SpeechAudioSink: @unchecked Sendable {
     public func start(locale: Locale = Locale(identifier: "en-US")) async throws {
         stop()
         let revision = self.revision
+        interruptedSegments = 0
+        captionText.begin(revision); caption = captionText.text
         guard SupportedLanguage.allCases.contains(where: {
             $0.speechLocaleIdentifier.caseInsensitiveCompare(locale.identifier.replacingOccurrences(of: "_", with: "-")) == .orderedSame
         }) else { throw ProbeError.speechUnavailable }
@@ -199,38 +133,43 @@ final class SpeechAudioSink: @unchecked Sendable {
         self.recognizer = recognizer
         sessionBegan = ContinuousClock().now
         try beginRequest(revision: revision)
+        state = "等待音频；尚未验证"
     }
     private func beginRequest(revision: Int) throws {
         guard self.revision == revision, let recognizer, recognizer.isAvailable,
               recognizer.supportsOnDeviceRecognition else { throw ProbeError.speechUnavailable }
         requestRevision &+= 1
         let requestRevision = self.requestRevision
-        epoch = UUID(); sequence = 0; lastText = ""; finalSent = false; rolling = false
+        epoch = UUID(); sequence = 0; requestLedger = SpeechRequestLedger(); finalSent = false; rolling = false
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true
         self.request = request
         guard let audioRequest = sink.install(request) else { throw ProbeError.speechUnavailable }
-        state = "等待音频；尚未验证"
         let sink = self.sink
         task = recognizer.recognitionTask(with: request) { [weak self, sink] result, error in
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal == true
             let failed = error != nil
-            // Best-effort sealing before main-actor scheduling, without blocking a Speech callback.
-            // A late result from an older request cannot detach a newer recognizer's input.
+            // Marks this request ended before main-actor scheduling, without blocking a Speech callback: no later
+            // packet is delivered to it. A late result from an older request cannot end a newer recognizer's input.
             if isFinal || failed { sink.sealFromCallback(requestToken: audioRequest) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.revision == revision, self.requestRevision == requestRevision else { return }
                 if let text, !text.isEmpty {
                     guard text.count <= 4096, text.utf8.count <= 24_576 else { self.fail(); return }
-                    self.lastText = text; self.caption = text
-                    self.state = "已收到本地识别文本；需人工比对"
+                }
+                // Nothing after a final result (for example a reordered partial) changes this request.
+                guard self.requestLedger.record(text: text, isFinal: isFinal, failed: failed) else { return }
+                if let text, !text.isEmpty {
+                    if self.captionText.show(text, for: revision) { self.caption = self.captionText.text }
+                    self.state = self.receivingState
                     self.publish(text, final: isFinal)
                 }
                 if isFinal { self.rollover(revision: revision, requestRevision: requestRevision) }
                 else if failed && !self.rolling { self.fail() }
+                // A failure during a rollover is handled by the rollover task through the ledger.
             }
         }
         let began = ContinuousClock().now
@@ -246,6 +185,10 @@ final class SpeechAudioSink: @unchecked Sendable {
             }
         }
     }
+    private var receivingState: String {
+        interruptedSegments == 0 ? "已收到本地识别文本；需人工比对"
+            : "已收到本地识别文本；需人工比对（自动轮转中断 \(interruptedSegments) 段，未收到最终结果）"
+    }
     private func elapsed() -> TimeInterval {
         let duration = sessionBegan.duration(to: ContinuousClock().now).components
         return Double(duration.seconds) + Double(duration.attoseconds) / 1e18
@@ -260,22 +203,47 @@ final class SpeechAudioSink: @unchecked Sendable {
         guard self.revision == revision, self.requestRevision == requestRevision, !rolling else { return }
         rolling = true; rotationTask?.cancel(); rotationTask = nil
         guard sink.beginRollover() else { fail(); return }
+        requestLedger.requestEnd()
         request?.endAudio()
+        let began = ContinuousClock().now
         // Capture continues into bounded memory. New Speech consumes only unsubmitted packets.
         rolloverTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for _ in 0..<100 {
+            var ending: SpeechRequestLedger.Ending?
+            while ending == nil {
                 guard !Task.isCancelled, self.revision == revision, self.requestRevision == requestRevision else { return }
                 if self.sink.snapshot().failure != nil { self.fail(); return }
-                if self.task?.state == .completed { break }
-                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                // The request's own outcome decides, not the task state alone: a completed task's final result can
+                // still be on its way to the main actor.
+                ending = self.requestLedger.ending(taskCompleted: self.task?.state == .completed,
+                                                   deadlinePassed: began.duration(to: ContinuousClock().now) >= .seconds(2))
+                if ending == nil {
+                    do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                }
             }
-            guard self.revision == revision, self.requestRevision == requestRevision, !Task.isCancelled else { return }
-            guard self.task?.state == .completed else { self.fail(); return }
-            if !self.lastText.isEmpty { self.publish(self.lastText, final: true) }
-            self.request = nil; self.task = nil; self.rolloverTask = nil
-            do { try self.beginRequest(revision: revision) } catch { self.fail() }
+            guard let outcome = ending, self.revision == revision, self.requestRevision == requestRevision,
+                  !Task.isCancelled else { return }
+            self.finishRollover(outcome, revision: revision)
         }
+    }
+    private func finishRollover(_ ending: SpeechRequestLedger.Ending, revision: Int) {
+        switch ending {
+        case .final:
+            break
+        case .interrupted(let unconfirmed):
+            // Partial text stays partial: it was published as non-final and is never re-published as final.
+            if let unconfirmed, !unconfirmed.isEmpty {
+                interruptedSegments += 1
+                state = "自动轮转时识别中断，最后一段未收到最终结果（共 \(interruptedSegments) 段）；该段仅为临时文本，需人工比对"
+            } else {
+                state = "自动轮转时识别任务未给出最终结果；无待确认文本，继续识别；需人工比对"
+            }
+        case .unconfirmed:
+            fail(); return
+        }
+        if let task, task.state != .completed { draining.append(task) }
+        request = nil; task = nil; rolloverTask = nil
+        do { try beginRequest(revision: revision) } catch { fail() }
     }
     private func fail() {
         let bufferFailure = sink.snapshot().failure
@@ -288,21 +256,29 @@ final class SpeechAudioSink: @unchecked Sendable {
         revision &+= 1; requestRevision &+= 1
         rotationTask?.cancel(); rotationTask = nil
         rolloverTask?.cancel(); rolloverTask = nil
+        let wasActive = recognizer != nil || task != nil || request != nil
         sink.stop(); request?.endAudio(); task?.cancel()
-        if let task { draining = task }
-        request = nil; task = nil; recognizer = nil; state = "已停止；无真机结论"
-        lastText = ""; finalSent = false; rolling = false
+        if let task { draining.append(task) }
+        request = nil; task = nil; recognizer = nil
+        requestLedger = SpeechRequestLedger(); finalSent = false; rolling = false
+        captionText.end(); caption = captionText.text
+        // Stopping an inactive probe keeps its message (for example a failure reason).
+        if wasActive { state = draining.isEmpty ? Self.stoppedState : Self.stoppingState }
     }
-    /// A missing acknowledgement prevents replacement; no unbounded polling or automatic retry.
+    /// A missing acknowledgement prevents replacement and is shown; no unbounded polling or automatic retry.
     public func waitUntilStopped() async -> Bool {
         guard task == nil else { return false }
         let revision = self.revision
         for _ in 0..<100 {
             guard self.revision == revision, !Task.isCancelled else { return false }
-            guard let draining else { return true }
-            if draining.state == .completed { self.draining = nil; return true }
+            draining.removeAll { $0.state == .completed }
+            if draining.isEmpty {
+                if state == Self.stoppingState || state == Self.unconfirmedStopState { state = Self.stoppedState }
+                return true
+            }
             do { try await Task.sleep(for: .milliseconds(20)) } catch { return false }
         }
+        state = Self.unconfirmedStopState
         return false
     }
 }

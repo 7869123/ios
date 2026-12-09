@@ -1,5 +1,22 @@
 # iOS 27 跨 App 音频与 PiP 字幕 PoC
 
+## 最新补充（2026-12-09）：Astra 整仓复核 P01–P06（尚未编译，真机未验证）
+
+依据对 main `4b04a11` 的整仓复核修改；定位仍是「技术诊断 · 未验收」。下列改动还没有经过 core-linux / poc-sdk 编译和测试。
+
+| 发现 | 修正 | 可移植测试 |
+|---|---|---|
+| P01 自动轮转吞掉识别失败，把临时文本当最终文本 | 新增 `SpeechRequestLedger`，每个请求单独记录 partial / final / failed / 主动结束；收到 final 才进入下一个请求，报错或到期仍没有 final 判为中断，partial 保持临时标记，界面显示「自动轮转中断 N 段，未收到最终结果」；任务完成但结果未到时等到 2 秒截止 | `SpeechSessionTests` |
+| P02 最终回调与音频封口之间的丢包窗口 | 投递逻辑移到 `SealableAudioDelivery`：回调先在独立 `endLock` 下写结束标记（按请求集合记录，旧请求的迟到回调不会覆盖当前请求的标记），再尝试 `lock.try()`；`drain` 每取一个包都复核请求令牌和结束标记 | `SpeechSessionTests` |
+| P03 新会话重新显示上一会话字幕 | `SessionScopedText` 按会话归属字幕；PiP 每次 stop / prepare 重置占位文字；`PoCSession.start` 重置翻译状态和资源列表 | `SpeechSessionTests` |
+| P04 PiP 停止不等系统确认 | `PictureInPictureLedger` 按 controller 身份记录；`SubtitlePiPProbe.stop()` 改为 `async -> Bool`、`prepare()` 改为 `async throws`，停止时等系统停止 / 失败回调或 `isPictureInPictureActive == false`，3 秒没确认返回 false 并显示可重试的失败；启动完成在停止之后会再停一次；用户关掉 PiP 也会记录 | `SpeechSessionTests` |
+| P05 采集启动 / 停止等待没有截止时间 | `waitForValue(of:timeout:)`、`DeadlineRace`；`ScreenAudioProbe.release` 等 startCapture、stopCapture 各最多 5 秒，超时显示失败并保留所有权、禁止重启；迟到成功自动完成一次释放；`ProbeLifecycle` 新增 `releaseTimeout`、`retryFailedRelease` 等；`PoCSession` 外层 20 秒 | `ReleaseDeadlineTests` |
+| P06 资源释放失败被界面隐藏 | 新增公开 `CaptureSessionStatus`、`CaptureResource`，`PoCSession.status` 列出未确认释放的资源（采集、画中画、识别、翻译）；Host 用单独一行红字显示，非空闲时禁用「授权并采集」，释放失败时停止按钮为「再次停止并释放」 | `ReleaseDeadlineTests` |
+
+- 公开接口：`SubtitlePiPProbe.prepare()` → `async throws`，`stop()` → `async -> Bool`（`@discardableResult`）；`PoCSession.status`；新类型 `CaptureSessionStatus`、`CaptureResource`。
+- 已知限制：PiP 停止 3 秒没确认时只能手动再次停止，不会在系统迟到确认后自动收尾；PoCSession 释放已超过 20 秒外层期限但还没结束时，采集迟到完成的那次通知仍可能被忽略（释放结束时会读到最终状态，影响很小）。
+- 需要验证：`build_poc` 编译；真机上 Speech、ScreenCaptureKit、AVKit 回调时序，以及 2 / 3 / 5 / 20 秒这些截止时间是否合适。
+
 ## 最新补充（2026-12-02）：0417536 复核的三项竞态修正（SDK 编译与可移植测试通过，真机未验证）
 
 依据独立只读复核（被复核提交 `0417536`）的三项高优先级发现与细化验收条件修改；定位仍是「技术诊断 · 未验收」。

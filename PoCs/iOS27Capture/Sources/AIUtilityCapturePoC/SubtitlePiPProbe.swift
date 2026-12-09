@@ -21,19 +21,26 @@ private final class PlaybackState: @unchecked Sendable {
     AVPictureInPictureSampleBufferPlaybackDelegate, AVPictureInPictureControllerDelegate {
     public let displayLayer = AVSampleBufferDisplayLayer()
     @Published public private(set) var state = "未验证"
+    /// Reset to the placeholder on every stop and prepare, so a new session never redraws the previous one's text.
     public var caption = "AIUtility 字幕技术验证"
+    private static let captionPlaceholder = "AIUtility 字幕技术验证"
+    /// How long a stop waits for the system to confirm PiP stopped. Device timing is unverified.
+    private static let stopTimeout: Duration = .seconds(3)
     private var controller: AVPictureInPictureController?
+    /// The owned controller's activity from our requests and the system's callbacks.
+    private var ledger = PictureInPictureLedger()
+    /// The stop in progress; concurrent stops wait for it.
+    private var stopping: Task<Bool, Never>?
     private var timer: Timer?
     private var timebase: CMTimebase?
     private nonisolated let playback = PlaybackState()
     private var ownsAudioSession = false
     var isStopped: Bool { controller == nil && timer == nil && !ownsAudioSession }
     public override init() { super.init(); displayLayer.videoGravity = .resizeAspect }
-    public func prepare() throws {
-        stop()
-        guard isStopped else { throw ProbeError.pictureInPictureUnavailable }
+    public func prepare() async throws {
+        guard await stop(), isStopped else { throw ProbeError.pictureInPictureUnavailable }
         do { try prepareResources() }
-        catch { stop(); throw error }
+        catch { _ = await stop(); throw error }
     }
     private func prepareResources() throws {
         guard AVPictureInPictureController.isPictureInPictureSupported() else { throw ProbeError.pictureInPictureUnavailable }
@@ -49,8 +56,10 @@ private final class PlaybackState: @unchecked Sendable {
         CMTimebaseSetTime(timebase, time: .zero); CMTimebaseSetRate(timebase, rate: 1)
         self.timebase = timebase; displayLayer.controlTimebase = timebase
         let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: self)
-        controller = AVPictureInPictureController(contentSource: source)
-        controller?.delegate = self
+        self.controller = AVPictureInPictureController(contentSource: source)
+        guard let controller = self.controller else { throw ProbeError.pictureInPictureUnavailable }
+        controller.delegate = self
+        ledger.attach(ObjectIdentifier(controller))
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -61,28 +70,63 @@ private final class PlaybackState: @unchecked Sendable {
         state = "已准备；请等待 isPictureInPicturePossible"
     }
     public func start() throws {
-        guard controller?.isPictureInPicturePossible == true else { throw ProbeError.pictureInPictureUnavailable }
-        controller?.startPictureInPicture(); state = "已请求 PiP；等待系统回调"
+        guard let controller, controller.isPictureInPicturePossible,
+              ledger.requestStart(ObjectIdentifier(controller)) else { throw ProbeError.pictureInPictureUnavailable }
+        controller.startPictureInPicture(); state = "已请求 PiP；等待系统回调"
     }
-    public func stop() {
+    /// Releases PiP only after the system confirms it stopped (its stop callback, or its report that PiP is no longer
+    /// active). Without that confirmation in time it returns false and keeps the controller and its delegate, so a
+    /// retry can still finish; the caller keeps restart blocked meanwhile.
+    @discardableResult public func stop() async -> Bool {
+        if let stopping { return await stopping.value }
+        let task = Task { @MainActor [self] in await performStop() }
+        stopping = task
+        let stopped = await task.value
+        if stopping == task { stopping = nil }
+        return stopped
+    }
+    private func performStop() async -> Bool {
+        caption = Self.captionPlaceholder
         timer?.invalidate(); timer = nil
-        controller?.delegate = nil
-        controller?.stopPictureInPicture()
-        controller?.contentSource = nil
-        controller = nil
+        playback.paused = true
+        if let controller {
+            guard await confirmStopped(controller) else {
+                state = "PiP 停止 3 秒内未得到系统确认；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
+                return false
+            }
+            controller.delegate = nil
+            controller.contentSource = nil
+            self.controller = nil
+            ledger.detach()
+        }
         displayLayer.flushAndRemoveImage()
         displayLayer.controlTimebase = nil; timebase = nil
-        playback.paused = true
         if ownsAudioSession {
             do {
                 try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 ownsAudioSession = false
             } catch {
                 state = "音频会话释放返回错误；请再次停止，勿认定系统已释放"
-                return
+                return false
             }
         }
         state = "已停止；无真机结论"
+        return true
+    }
+    private func confirmStopped(_ controller: AVPictureInPictureController) async -> Bool {
+        let id = ObjectIdentifier(controller)
+        var progress = ledger.requestStop(id, systemActive: controller.isPictureInPictureActive)
+        guard progress != .stopped else { return true }
+        controller.stopPictureInPicture(); ledger.stopCalled()
+        state = "已请求停止 PiP；等待系统确认"
+        let deadline = ContinuousClock.now.advanced(by: Self.stopTimeout)
+        while true {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return false }
+            progress = ledger.observe(id, systemActive: controller.isPictureInPictureActive)
+            if progress == .stopped { return true }
+            if progress == .callStop { controller.stopPictureInPicture(); ledger.stopCalled() }
+            if ContinuousClock.now >= deadline { ledger.stopDidTimeOut(); return false }
+        }
     }
     private func renderFrame() throws {
         guard !playback.paused else { return }
@@ -140,15 +184,29 @@ private final class PlaybackState: @unchecked Sendable {
     nonisolated public func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         let identity = ObjectIdentifier(controller)
         Task { @MainActor [weak self] in
-            guard let self, self.controller.map(ObjectIdentifier.init) == identity else { return }
-            self.state = "收到 PiP 启动回调；需人工确认跨 App 持续刷新"
+            // Any controller but the owned one (an old, released one) is ignored.
+            guard let self, let progress = self.ledger.didStart(identity) else { return }
+            if progress == .callStop {
+                // PiP started after our stop request: ask again; the waiting stop sees the stop callback.
+                self.controller?.stopPictureInPicture(); self.ledger.stopCalled()
+            } else if !self.ledger.stopRequested {
+                self.state = "收到 PiP 启动回调；需人工确认跨 App 持续刷新"
+            }
         }
     }
     nonisolated public func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         let identity = ObjectIdentifier(controller)
         Task { @MainActor [weak self] in
-            guard let self, self.controller.map(ObjectIdentifier.init) == identity else { return }
+            guard let self, self.ledger.failedToStart(identity) != nil, !self.ledger.stopRequested else { return }
             self.state = "PiP 启动失败"
+        }
+    }
+    nonisolated public func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        let identity = ObjectIdentifier(controller)
+        Task { @MainActor [weak self] in
+            guard let self, self.ledger.didStop(identity) != nil, !self.ledger.stopRequested else { return }
+            // Not our stop (that one is reported by stop()): the system or the user closed PiP.
+            self.state = "PiP 已由系统或用户关闭；字幕层仍保留，可再次开始 PiP"
         }
     }
 }

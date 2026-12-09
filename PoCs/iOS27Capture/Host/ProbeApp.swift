@@ -12,10 +12,12 @@ import AIUtilityCapturePoC
 #if !targetEnvironment(simulator) && !canImport(ScreenCaptureKit)
 #error("iphoneos must compile the real ScreenCaptureKit probe; a device placeholder is forbidden")
 #elseif canImport(ScreenCaptureKit)
+private let probeIntroMessage = "未进行真机验证。本诊断入口只做本地英文 ASR；不含 API Key。"
+
 @available(iOS 27.0, *)
 @MainActor struct ProbeView: View {
     @StateObject private var session = PoCSession()
-    @State private var error = "未进行真机验证。本诊断入口只做本地英文 ASR；不含 API Key。"
+    @State private var error = probeIntroMessage
     var body: some View {
         ProbeControls(session: session, speech: session.speech, capture: session.capture, pip: session.pip, error: $error)
     }
@@ -31,6 +33,10 @@ import AIUtilityCapturePoC
     var body: some View {
         VStack(spacing: 12) {
             Text("AIUtility 技术诊断 · 未验收")
+            // Release failures have their own line: no later message can replace it.
+            if let notice = session.status.releaseNotice {
+                Text(notice).font(.caption).foregroundStyle(.red)
+            }
             Text(error).font(.caption)
             Text(capture.state); Text(speech.state); Text(pip.state)
             Text(session.translationState)
@@ -39,9 +45,20 @@ import AIUtilityCapturePoC
             }
             Text(speech.caption)
             LayerPreview(pip: pip).frame(height: 120)
-            Button("授权并采集") { Task { do { try await session.start() } catch { self.error = "启动失败；请检查设备能力、权限及签名" } } }
+            Button("授权并采集") {
+                Task {
+                    // A new session starts without the previous session's messages.
+                    self.error = probeIntroMessage
+                    do { try await session.start() } catch {
+                        self.error = session.status.phase == .releaseFailed
+                            ? "启动失败，且资源未确认释放；见上方提示"
+                            : "启动失败；请检查设备能力、权限及签名"
+                    }
+                }
+            }
+            .disabled(!session.status.canStart)
             Button("开始 PiP") { do { try pip.start() } catch { self.error = "PiP 尚不可用；检查预览层和后台模式" } }
-            Button("停止") { Task { await session.stop() } }
+            Button(session.status.phase == .releaseFailed ? "再次停止并释放" : "停止") { Task { await session.stop() } }
         }
         .padding()
         // Raw transcript only until translations arrive; afterwards PoCSession owns the PiP caption.

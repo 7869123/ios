@@ -13,6 +13,12 @@ import AIUtilityCore
     /// True once a translated segment reached the PiP caption in this session; the host then stops mirroring the
     /// raw transcript there, which used to overwrite the translation.
     @Published public private(set) var showsTranslation = false
+    /// Lifecycle phase and the resources not confirmed released. The host shows it apart from the ordinary status
+    /// lines, so no later message can hide a failed release.
+    @Published public private(set) var status = CaptureSessionStatus()
+    private let initialTranslationState: String
+    /// Resources the current release has not confirmed yet.
+    private var unreleased: Set<CaptureResource> = []
     private var translationTask: Task<Void, Never>?
     private var inputTask: Task<Void, Never>?
     private enum Input: Sendable { case transcript(SpeechTranscript), tick(TimeInterval) }
@@ -43,11 +49,26 @@ import AIUtilityCore
         self.pipeline = pipeline
         self.gate = pipeline.map { TranslationPipelineGate(pipeline: $0) }
         capture = ScreenAudioProbe(speech: speech)
-        if engine != nil { translationState = "等待稳定语音段；无真机结论" }
+        initialTranslationState = engine != nil ? "等待稳定语音段；无真机结论" : "未启用 API 翻译"
+        translationState = initialTranslationState
+        // Outer guard: the capture, PiP and speech waits are bounded, the translation pipeline stop is not.
+        lifecycle.releaseTimeout = .seconds(20)
+        lifecycle.onLateRelease = { [weak self] _, released in
+            guard let self else { return }
+            if released, self.translationState == PoCSession.releaseFailedState {
+                self.translationState = PoCSession.audioStoppedState
+            }
+            self.publishStatus()
+        }
     }
     public func start() async throws {
-        guard let session = lifecycle.begin() else { throw ProbeError.operationInProgress }
+        guard let session = lifecycle.begin() else { publishStatus(); throw ProbeError.operationInProgress }
+        // A new session starts from clean display state: no caption, translation or message of the previous one.
+        // Speech and PiP reset their own captions when they stop and start.
         showsTranslation = false
+        translationState = initialTranslationState
+        unreleased = []
+        publishStatus()
         do {
             try Task.checkCancellation()
             try await prepareTranslation(session: session)
@@ -62,11 +83,14 @@ import AIUtilityCore
             try await speech.start(language: sourceLanguage)
             try Task.checkCancellation()
             guard lifecycle.accepts(session) else { throw CancellationError() }
-            try pip.prepare()
+            try await pip.prepare()
+            try Task.checkCancellation()
+            guard lifecycle.accepts(session) else { throw CancellationError() }
             observeAudioEvents(session: session)
             capture.onTermination = { [weak self] in await self?.captureDidTerminate(session: session) }
             capture.presentPicker()
             lifecycle.didStart(session)
+            publishStatus()
         }
         catch {
             if lifecycle.accepts(session) { await stop(expected: session) }
@@ -150,19 +174,33 @@ import AIUtilityCore
     private static let releaseFailedState = "系统资源释放返回错误；禁止重新开始，请再次停止或结束 App"
     private func stop(expected: UInt64?, captureAlreadyAttempted: Bool = false) async {
         await lifecycle.stop(expected: expected) { [self] in
+            // Every resource counts as unreleased until its own release is confirmed; a retry starts over.
+            unreleased = Set(CaptureResource.allCases)
+            publishStatus()
             audioObservers.forEach { NotificationCenter.default.removeObserver($0) }
             audioObservers.removeAll()
             revision &+= 1; translationTask?.cancel(); translationTask = nil
             input?.finish(); input = nil; inputTask?.cancel(); inputTask = nil
             // Detach producers before resource release suspends. Restart stays blocked.
             speech.onTranscript = nil; speech.onStableTick = nil; speech.onFailure = nil
-            speech.stop(); pip.stop()
+            speech.stop()
+            let pipStopped = await pip.stop()
+            if pipStopped && pip.isStopped { unreleased.remove(.pictureInPicture) }
             // Termination has already attempted capture release; only a user stop retries a failure.
             if !captureAlreadyAttempted { await capture.stop() }
+            if capture.isStopped { unreleased.remove(.capture) }
             await gate?.close()
-            let speechStopped = await speech.waitUntilStopped()
-            return capture.isStopped && pip.isStopped && speechStopped
+            unreleased.remove(.translation)
+            if await speech.waitUntilStopped() { unreleased.remove(.speech) }
+            // A capture release that timed out above may have finished late while this release was still waiting;
+            // its notification found this release in flight, so this release records it itself.
+            if capture.isStopped { unreleased.remove(.capture) }
+            return unreleased.isEmpty
         }
+        publishStatus()
+    }
+    private func publishStatus() {
+        status = CaptureSessionStatus(lifecycle: lifecycle, unreleased: unreleased)
     }
     private func observeAudioEvents(session: UInt64) {
         for name in [AVAudioSession.interruptionNotification, AVAudioSession.routeChangeNotification,

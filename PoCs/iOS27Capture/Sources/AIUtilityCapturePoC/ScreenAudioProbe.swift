@@ -82,6 +82,15 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
     private var stopLedger = CaptureStopLedger()
     /// Generation of the stream allowed to feed speech; detached when the stream is released.
     private var captureGeneration: UUID?
+    /// Release waits this long for a pending startCapture and for stopCapture. Neither system call has its own
+    /// deadline, and cancelling a Swift task does not make the framework return. Device timing is unverified.
+    private static let startWaitTimeout: Duration = .seconds(5)
+    private static let stopCallTimeout: Duration = .seconds(5)
+    /// A stopCapture call still in flight (its wait may have timed out). A retry waits on it instead of calling again.
+    private var stopCall: Task<Bool, Never>?
+    /// System calls whose late return already finishes the release; one watcher per call.
+    private var watchedStart: Task<Void, Never>?
+    private var watchedStop: Task<Bool, Never>?
     var isStopped: Bool { lifecycle.phase == .idle }
     var onTermination: (() async -> Void)?
     public init(speech: LocalSpeechProbe) { self.speech = speech; super.init() }
@@ -156,25 +165,44 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         if pickerRegistered, let callbacks { picker.remove(callbacks) }
         pickerRegistered = false
         picker.isActive = false
-        let pendingStart = startTask
-        let stoppingStream = stream
+        let session = lifecycle.revision
         let stoppingOutput = output
         let stoppingCallbacks = callbacks
-        startTask = nil
-        pendingStart?.cancel()
-        await pendingStart?.value
-        // Skipped when the system already confirmed this stream's termination; called once after a late start.
-        if let stoppingStream, stopLedger.needsStopCall {
-            do { try await stoppingStream.stopCapture() }
-            catch {
-                // Confirmation that arrived while the call was in flight completes the release without a retry.
-                guard stopLedger.releasedDespiteStopError else {
-                    // Keep ownership and block a replacement stream until an explicit stop retry succeeds.
-                    state = "stopCapture 返回错误；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
-                    return false
+        if let pendingStart = startTask {
+            pendingStart.cancel()
+            guard await waitForValue(of: pendingStart, timeout: Self.startWaitTimeout) != nil else {
+                // startCapture may still return and start the stream: keep owning it and finish the stop then.
+                state = "startCapture 5 秒内未返回；保留采集所有权并禁止重新开始；返回后会自动继续停止，也可再次停止"
+                if watchedStart != pendingStart {
+                    watchedStart = pendingStart
+                    finishReleaseWhenReturned(pendingStart, session: session)
                 }
+                return false
+            }
+            if startTask == pendingStart { startTask = nil }
+        }
+        // Skipped when the system already confirmed this stream's termination; called once after a late start.
+        if let stoppingStream = stream, stopLedger.needsStopCall {
+            let call = stopCall ?? makeStopCall(stoppingStream, session: session)
+            stopCall = call
+            guard let returnedNormally = await waitForValue(of: call, timeout: Self.stopCallTimeout) else {
+                // The call keeps running and keeps the stream; a retry waits on this same call.
+                state = "stopCapture 5 秒内未返回；保留采集所有权并禁止重新开始；系统返回后会自动完成释放，也可再次停止"
+                if watchedStop != call {
+                    watchedStop = call
+                    finishReleaseWhenReturned(call, session: session)
+                }
+                return false
+            }
+            if stopCall == call { stopCall = nil }
+            // Confirmation that arrived while the call was in flight completes the release without a retry.
+            guard returnedNormally || stopLedger.releasedDespiteStopError else {
+                // Keep ownership and block a replacement stream until an explicit stop retry succeeds.
+                state = "stopCapture 返回错误；禁止重新开始，请再次停止或结束 App，勿认定系统已释放"
+                return false
             }
         }
+        stopCall = nil
         stopLedger.detach()
         if let captureGeneration { speech.sink.detachCapture(captureGeneration) }
         captureGeneration = nil
@@ -183,6 +211,32 @@ private final class CaptureOutput: NSObject, SCStreamOutput, @unchecked Sendable
         starting = false
         state = "已停止；无真机结论"
         return true
+    }
+    private func makeStopCall(_ stream: SCStream, session: UInt64) -> Task<Bool, Never> {
+        let identity = ObjectIdentifier(stream)
+        return Task { @MainActor [weak self] in
+            do {
+                try await stream.stopCapture()
+                // Recorded even after the wait timed out; an older stream or session never matches a newer one.
+                self?.stopLedger.stopCallDidSucceed(stream: identity, session: session)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+    /// A system call that outlived its deadline still owns the stream. When it returns, finish the release the user
+    /// already asked for (once, and only while this session's release is still failed), then let PoCSession finish
+    /// its own failed release. A restart stays blocked until then.
+    private func finishReleaseWhenReturned<Value: Sendable>(_ call: Task<Value, Never>, session: UInt64) {
+        Task { @MainActor [weak self] in
+            _ = await call.value
+            guard let self else { return }
+            let notify = self.onTermination
+            guard await self.lifecycle.retryFailedRelease(session, release: { [self] in await self.release() }),
+                  self.lifecycle.revision == session else { return }
+            await notify?()
+        }
     }
     fileprivate func terminate(session: UInt64, source: ObjectIdentifier?, message: String,
                                streamAlreadyStopped: Bool = false) async {
