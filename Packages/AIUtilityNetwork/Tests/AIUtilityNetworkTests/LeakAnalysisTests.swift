@@ -269,6 +269,213 @@ struct LeakAnalysisTests {
         #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
         #expect(LeakAnalysis.verdict(o) == .inconclusive)
     }
+
+    // MARK: Public host candidates and mixed families (review N02)
+
+    @Test func publicHostCandidateDifferentFromTheExitIsAnAnomaly() {
+        // STUN went through the VPN, but the page reads the real public address from a host candidate.
+        let host = ICECandidate("candidate:3 1 udp 2122260223 \(homeIP) 50002 typ host")
+        let o = almostClear(webRTC: [host].compactMap { $0 })
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.warning])
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+        #expect(findings.first?.title == "发现异常")
+        let detail = findings.first { $0.kind == .webRTC }?.detail ?? ""
+        // The evidence keeps its source: the page's host candidate, not the app's own STUN query.
+        #expect(detail.contains("网页 WebRTC 本机（host）候选：" + homeIP))
+        #expect(!detail.contains("App 原生 STUN："))
+    }
+
+    @Test func nativeSTUNEvidenceIsLabelledAsNative() {
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP), stun: ["Cloudflare STUN": STUN.Endpoint(address: homeIP, port: 5000)],
+                                 webRTC: [], dns: allDNS("203.0.113.53"), geo: geo)
+        let detail = LeakAnalysis.findings(o).first { $0.kind == .webRTC }?.detail ?? ""
+        #expect(detail.contains("App 原生 STUN：" + homeIP))
+        #expect(!detail.contains("网页 WebRTC 本机"))
+    }
+
+    @Test func publicHostCandidateEqualToTheExitIsExplained() {
+        let host = ICECandidate("candidate:3 1 udp 2122260223 \(exitIP) 50002 typ host")
+        let o = almostClear(webRTC: [host].compactMap { $0 })
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear])
+        #expect(LeakAnalysis.verdict(o) == .clear)
+    }
+
+    @Test func publicHostCandidateInAnotherFamilyIsNotClear() {
+        // HTTPS only over IPv4 while the page reads a public IPv6 host address: cannot be compared, never clear.
+        let host = ICECandidate("candidate:4 1 udp 2122194687 2001:db8::10 50003 typ host")
+        let o = almostClear(webRTC: [host].compactMap { $0 }, egress: egress(exitIP))
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("网页 WebRTC 本机（host）候选：2001:db8::10") == true)
+        #expect(LeakAnalysis.verdict(o) != .clear)
+        #expect(findings.first?.severity != .clear)
+    }
+
+    @Test func partlyComparableMixedFamiliesAreNotClear() {
+        // Every IPv4 answer matches the exit, but one STUN server answered over IPv6 and HTTPS had no IPv6 exit.
+        var stun = allSTUN(exitIP)
+        stun.updateValue(STUN.Endpoint(address: "2001:db8::10", port: 5000), forKey: STUN.servers[1].name)
+        let reflexive = ICECandidate("candidate:1 1 udp 1677729535 \(exitIP) 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let o = almostClear(stun: stun, webRTC: [reflexive].compactMap { $0 }, egress: egress(exitIP))
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("App 原生 STUN：2001:db8::10") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        #expect(findings.first?.title == "证据不足")
+    }
+
+    @Test func mixedFamiliesStillReportTheComparableAnomaly() {
+        // An IPv6 address that cannot be compared does not hide an IPv4 one that differs from the exit.
+        let v6 = ICECandidate("candidate:4 1 udp 2122194687 2001:db8::10 50003 typ host")
+        let v4 = ICECandidate("candidate:3 1 udp 2122260223 \(homeIP) 50002 typ host")
+        let o = almostClear(webRTC: [v6, v4].compactMap { $0 }, egress: egress(exitIP))
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.warning])
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
+    @Test func bothFamiliesComparableAndMatchingIsClear() {
+        let v6 = ICECandidate("candidate:4 1 udp 2122194687 2001:db8::20 50003 typ host")
+        let v4 = ICECandidate("candidate:1 1 udp 1677729535 \(exitIP) 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let o = almostClear(webRTC: [v6, v4].compactMap { $0 })
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear])
+        #expect(LeakAnalysis.verdict(o) == .clear)
+    }
+
+    @Test func relayCandidateIsNeverClear() {
+        // The page configures no relay server, so a relay address cannot be explained or compared.
+        let relay = ICECandidate("candidate:5 1 udp 41885439 203.0.113.77 50004 typ relay raddr 0.0.0.0 rport 0")
+        let o = almostClear(webRTC: [relay].compactMap { $0 })
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func nonPublicSTUNAnswerIsNotClear() {
+        // A STUN server on the internet answered with a shared (CGNAT) address: unexplained, so never clear, and
+        // never a leak warning either (it is nobody's exit). Not sent for a geo lookup.
+        var stun = allSTUN(exitIP)
+        stun.updateValue(STUN.Endpoint(address: "100.64.0.8", port: 5000), forKey: STUN.servers[1].name)
+        let o = almostClear(stun: stun)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("App 原生 STUN：100.64.0.8") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        #expect(!LeakAnalysis.geoLookupAddresses(o).contains("100.64.0.8"))
+    }
+
+    @Test func nonPublicReflexiveCandidateIsNotClear() {
+        let reflexive = ICECandidate("candidate:1 1 udp 1677729535 192.168.1.30 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let o = almostClear(webRTC: [reflexive].compactMap { $0 })
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.inconclusive])
+        #expect(findings.first { $0.kind == .webRTC }?.detail.contains("网页 WebRTC 反射（srflx）候选：192.168.1.30") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func privateHostCandidateStaysALANNote() {
+        // A private host address is the LAN note's business, not an unexplained UDP address.
+        let lan = ICECandidate("candidate:2 1 udp 2122260223 192.168.1.20 50001 typ host")
+        let o = almostClear(webRTC: [lan].compactMap { $0 })
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear, .info])
+        #expect(LeakAnalysis.verdict(o) == .clear)
+    }
+
+    @Test func publicHostCandidateWithoutVPNIsOnlyInformation() {
+        let host = ICECandidate("candidate:3 1 udp 2122260223 \(homeIP) 50002 typ host")
+        let o = LeakObservations(tunnel: direct, egress: egress(exitIP), stun: allSTUN(exitIP), webRTC: [host].compactMap { $0 }, geo: geo)
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.info])
+        #expect(LeakAnalysis.verdict(o) == .notApplicable)
+    }
+
+    @Test func geoLookupIncludesPublicHostCandidatesAfterTheExits() {
+        let host = ICECandidate("candidate:3 1 udp 2122260223 \(homeIP) 50002 typ host")
+        let lan = ICECandidate("candidate:2 1 udp 2122260223 192.168.1.20 50001 typ host")
+        let hidden = ICECandidate("candidate:6 1 udp 2122260223 4f1c6d7e-1111-2222-3333-444455556666.local 50005 typ host")
+        let o = almostClear(webRTC: [host, lan, hidden].compactMap { $0 })
+        let addresses = LeakAnalysis.geoLookupAddresses(o)
+        #expect(addresses.contains(homeIP))
+        #expect(!addresses.contains("192.168.1.20"))
+        #expect(!addresses.contains { $0.hasSuffix(".local") })
+        // The web exits and resolvers come first, so a long candidate list cannot push them out of the lookup.
+        let crowded = LeakAnalysis.geoLookupAddresses(o, limit: 2)
+        #expect(crowded.allSatisfy { [exitIP, "2001:db8::20", "203.0.113.53"].contains($0) })
+    }
+
+    // MARK: Incomplete WebRTC gathering (app review item 11)
+
+    @Test func truncatedOrUnreadableGatheringIsNotClear() {
+        for gap in [WebRTCGathering.Gap.truncated, .unparsed, .failed] {
+            // `webRTCComplete` left at its default: the recorded gap alone keeps the check from being clear.
+            let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP),
+                                     webRTC: [], webRTCGaps: [gap], dns: allDNS("203.0.113.53"), geo: geo)
+            let findings = LeakAnalysis.findings(o)
+            #expect(severities(findings, .webRTC) == [.inconclusive])
+            #expect(findings.first { $0.kind == .webRTC }?.detail.contains(gap.summary) == true)
+            #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        }
+    }
+}
+
+@Suite("WebRTC candidate collection")
+struct WebRTCCandidateCollectorTests {
+    private static func line(_ n: Int) -> String {
+        "candidate:\(n) 1 udp 2122260223 probe-\(n).local \(50000 + n) typ host"
+    }
+
+    @Test func endOfGatheringIsComplete() {
+        var collector = WebRTCCandidateCollector()
+        collector.add(Self.line(1))
+        collector.add("candidate:2 1 udp 1677729535 203.0.113.10 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let gathering = collector.gathering(endedBy: nil)
+        #expect(gathering.candidates.count == 2)
+        #expect(gathering.complete)
+    }
+
+    @Test func timeoutKeepsWhatArrived() {
+        // The app's own time limit fired before the page reported the end: the anomaly seen so far survives.
+        var collector = WebRTCCandidateCollector()
+        collector.add("candidate:1 1 udp 1677729535 198.51.100.20 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let gathering = collector.gathering(endedBy: .timedOut)
+        #expect(gathering.candidates.map(\.address) == ["198.51.100.20"])
+        #expect(!gathering.complete)
+        #expect(gathering.gaps == [.timedOut])
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP), stun: allSTUN(exitIP), webRTC: gathering.candidates,
+                                 webRTCComplete: gathering.complete, webRTCGaps: gathering.gaps, geo: geo)
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
+    @Test func tooManyCandidatesMarksTruncation() {
+        var collector = WebRTCCandidateCollector()
+        for n in 0..<(WebRTCCandidateCollector.maxCandidates + 1) { collector.add(Self.line(n)) }
+        let gathering = collector.gathering(endedBy: nil)
+        #expect(gathering.candidates.count == WebRTCCandidateCollector.maxCandidates)
+        #expect(gathering.gaps == [.truncated])
+        #expect(!gathering.complete)
+    }
+
+    @Test func overlongLineIsDroppedAndMarked() {
+        var collector = WebRTCCandidateCollector()
+        let long = "candidate:1 1 udp 1677729535 198.51.100.20 50000 typ srflx raddr 0.0.0.0 rport 0 "
+            + String(repeating: "x", count: WebRTCCandidateCollector.maxLineLength)
+        collector.add(long)
+        let gathering = collector.gathering(endedBy: nil)
+        #expect(gathering.candidates.isEmpty)
+        #expect(gathering.gaps == [.truncated])
+    }
+
+    @Test func unreadableLineIsMarked() {
+        var collector = WebRTCCandidateCollector()
+        collector.add("candidate:1 1 udp 1677729535 not-an-address 50000 typ srflx")
+        collector.addUnreadable()
+        let gathering = collector.gathering(endedBy: .failed)
+        #expect(gathering.gaps == [.unparsed, .failed])
+        #expect(!gathering.complete)
+    }
+
+    @Test func legacyCompleteFlagStillMeansTimeLimit() {
+        #expect(WebRTCGathering(candidates: [], complete: false).gaps == [.timedOut])
+        #expect(WebRTCGathering(candidates: [], complete: true).complete)
+    }
 }
 
 @Suite("Review samples")

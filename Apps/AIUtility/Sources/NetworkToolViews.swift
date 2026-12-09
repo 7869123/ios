@@ -315,12 +315,17 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
 
 /// Gathers the ICE candidates a web page would see, in an off-screen WKWebView with a throw-away data store.
 /// No page is loaded from the network: the HTML is inline, and only the two STUN servers are contacted.
+/// The page reports each candidate as it arrives, so what was gathered before any time limit is kept.
 @MainActor final class WebRTCProbe: NSObject, WKScriptMessageHandler {
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<WebRTCGathering?, Never>?
+    /// True once the page has created its peer connection: from then on a time limit keeps what arrived.
+    private var started = false
+    private var collector = WebRTCCandidateCollector()
 
     /// nil: WebRTC is not available in the web view (or it failed before gathering, or the page never answered).
-    /// `complete` is false when the page reported at its own 6 s limit instead of at the end of gathering.
+    /// Otherwise every candidate that arrived; `gaps` records a time limit (the page's 6 s or this 8 s one),
+    /// dropped or unreadable candidates, or a page error, and any of them makes the gathering incomplete.
     static func gather(timeout: TimeInterval = 8) async -> WebRTCGathering? {
         let probe = WebRTCProbe()
         return await withTaskCancellationHandler {
@@ -341,9 +346,15 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
             view.loadHTMLString(Self.page, baseURL: URL(string: "https://localhost/"))
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                self?.finish(nil)
+                self?.finishSoFar(endedBy: .timedOut)
             }
         }
+    }
+
+    /// Ends with what arrived so far, marked incomplete by `gap` (nil: the page saw the end of gathering).
+    /// Before the page started gathering there is nothing to keep, so the result is nil.
+    private func finishSoFar(endedBy gap: WebRTCGathering.Gap?) {
+        finish(started ? collector.gathering(endedBy: gap) : nil)
     }
 
     fileprivate func finish(_ value: WebRTCGathering?) {
@@ -357,41 +368,53 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "rtc", let body = message.body as? [String: Any] else { return }
-        guard body["ok"] as? Bool == true else { finish(nil); return }
-        let lines = (body["candidates"] as? [String] ?? []).prefix(50)
-        // Only an explicit end of gathering counts as complete; a timeout keeps what was found so far.
-        let complete = body["complete"] as? Bool ?? false
-        finish(WebRTCGathering(candidates: lines.compactMap { ICECandidate(String($0.prefix(300))) }, complete: complete))
+        guard message.name == "rtc", continuation != nil, let body = message.body as? [String: Any] else { return }
+        switch body["type"] as? String {
+        case "start":
+            started = true
+        case "candidate":
+            started = true
+            if let line = body["line"] as? String { collector.add(line) } else { collector.addUnreadable() }
+        case "end":
+            // Only an explicit end of gathering counts as complete; the page's own time limit keeps what it found.
+            finishSoFar(endedBy: (body["complete"] as? Bool) == true ? nil : .timedOut)
+        case "unavailable":
+            finish(nil)
+        default:
+            // "error", or a message this version does not know: keep what arrived (nil before gathering started).
+            finishSoFar(endedBy: .failed)
+        }
     }
 
-    /// Creates a data channel offer so ICE gathering starts, then reports every candidate line once gathering
-    /// completes (complete: true) or what it has after 6 s (complete: false).
+    /// Creates a data channel offer so ICE gathering starts, posts every candidate line as it arrives, then posts
+    /// the end once gathering completes (complete: true) or after 6 s (complete: false).
     private static let page = """
     <!doctype html><meta charset="utf-8"><script>
     (async () => {
       const post = m => window.webkit.messageHandlers.rtc.postMessage(m);
-      if (!window.RTCPeerConnection) { post({ ok: false }); return; }
+      if (!window.RTCPeerConnection) { post({ type: "unavailable" }); return; }
       let done = false;
-      const found = [];
       let pc;
-      const finish = complete => {
+      const end = complete => {
         if (done) return;
         done = true;
         try { pc.close(); } catch (e) {}
-        post({ ok: true, complete: complete, candidates: found });
+        post({ type: "end", complete: complete });
       };
       try {
         pc = new RTCPeerConnection({ iceServers: [
           { urls: "stun:stun.cloudflare.com:3478" }, { urls: "stun:stun.l.google.com:19302" } ] });
+        post({ type: "start" });
         pc.onicecandidate = e => {
-          if (e.candidate && e.candidate.candidate) { found.push(e.candidate.candidate); } else if (!e.candidate) { finish(true); }
+          if (done) return;
+          if (e.candidate && e.candidate.candidate) { post({ type: "candidate", line: e.candidate.candidate }); }
+          else if (!e.candidate) { end(true); }
         };
         pc.createDataChannel("probe");
         await pc.setLocalDescription(await pc.createOffer());
-        setTimeout(() => finish(false), 6000);
+        setTimeout(() => end(false), 6000);
       } catch (e) {
-        if (!done) { done = true; post({ ok: false }); }
+        if (!done) { done = true; try { pc.close(); } catch (x) {} post({ type: "error" }); }
       }
     })();
     </script>
@@ -509,7 +532,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                 }
                 .accessibilityElement(children: .combine)
             }
-            Text("「未发现异常」只在开着 VPN / 代理、UDP、DNS、IPv6 三项都取到可比较的结果并且一致时出现；探测失败、超时或结果无法比较时显示「证据不足」。结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
+            Text("「未发现异常」只在开着 VPN / 代理、UDP、DNS、IPv6 三项都取到可比较的结果并且一致时出现（UDP 包括 App 原生 STUN 和网页 WebRTC 给出的全部公网地址）；探测失败、超时或结果无法比较时显示「证据不足」。结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
                 .font(.caption2).foregroundStyle(UtilityTheme.inkSecondary)
         }
     }
@@ -522,19 +545,28 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                     row(source.title, value: egressText(o.egress[source] ?? nil))
                 }
             }
-            group("UDP（STUN，与网页 WebRTC 走同一条路）") {
+            group("App 原生 UDP（STUN）") {
                 ForEach(Self.stunNames, id: \.self) { name in
                     row(name, value: stunText(o.stun[name] ?? nil, o))
                 }
             }
             group("网页 WebRTC") {
                 if let candidates = o.webRTC {
-                    let reflexive = candidates.filter { $0.kind == .srflx && !$0.isMDNS }
+                    let visible = candidates.filter { !$0.isMDNS && IPAddressText.isPublic($0.address) }
+                    let reflexive = visible.filter { $0.kind == .srflx || $0.kind == .prflx }
+                    let publicHost = visible.filter { $0.kind == .host }
+                    let relay = visible.filter { $0.kind == .relay }
                     let hidden = candidates.filter(\.isMDNS).count
-                    let lan = candidates.filter { $0.kind == .host && !$0.isMDNS }.count
-                    row("公网地址", value: addressList(reflexive.map(\.address), o))
-                    row("本机地址", value: "用 mDNS 隐藏 \(hidden) 个，直接列出 \(lan) 个")
-                    row("收集", value: o.webRTCComplete ? "已完成" : "6 秒内没有收集完，以上是超时前取到的")
+                    let lan = candidates.filter { $0.kind == .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) }.count
+                    let odd = candidates.filter { $0.kind != .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) }
+                    row("公网地址（经 STUN 反射）", value: addressList(reflexive.map(\.address), o))
+                    row("公网地址（本机候选，网页可直接读到）", value: addressList(publicHost.map(\.address), o))
+                    if !relay.isEmpty { row("中继地址", value: addressList(relay.map(\.address), o)) }
+                    if !odd.isEmpty { row("非公网的反射 / 中继地址", value: addressList(odd.map(\.address), o)) }
+                    row("本机地址", value: "用 mDNS 隐藏 \(hidden) 个，直接列出局域网地址 \(lan) 个")
+                    let reasons = LeakAnalysis.webRTCIncompleteReasons(o)
+                    row("收集", value: reasons.isEmpty ? "已完成"
+                        : "没有收集完整（" + reasons.joined(separator: "、") + "），以上是已取到的部分")
                 } else {
                     row("状态", value: "网页组件没有给出结果（不支持或被禁用）")
                 }

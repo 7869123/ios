@@ -55,10 +55,65 @@ public struct TunnelState: Sendable, Equatable {
 
 /// What the web view's WebRTC gathering produced.
 public struct WebRTCGathering: Sendable, Equatable {
+    /// Why the candidates may not be everything the page could see. Each is recorded on its own.
+    public enum Gap: String, Sendable, Hashable, CaseIterable {
+        /// The page's or the app's time limit ended gathering before its end was seen.
+        case timedOut
+        /// More candidates, or longer lines, than the app keeps: some were dropped.
+        case truncated
+        /// A candidate line could not be read; it may have carried an address.
+        case unparsed
+        /// The page reported an error after gathering had started.
+        case failed
+
+        public var summary: String {
+            switch self {
+            case .timedOut: "到时限仍没有收集完"
+            case .truncated: "候选太多或太长，只保留了一部分"
+            case .unparsed: "有候选无法解析"
+            case .failed: "收集中途出错"
+            }
+        }
+    }
+
+    /// What arrived before gathering ended, whatever ended it.
     public let candidates: [ICECandidate]
-    /// True when the page saw the end of candidate gathering; false when it reported what it had at its time limit.
-    public let complete: Bool
-    public init(candidates: [ICECandidate], complete: Bool) { self.candidates = candidates; self.complete = complete }
+    public let gaps: Set<Gap>
+    /// True only when the page saw the end of candidate gathering and nothing was dropped or unreadable.
+    public var complete: Bool { gaps.isEmpty }
+
+    public init(candidates: [ICECandidate], gaps: Set<Gap>) { self.candidates = candidates; self.gaps = gaps }
+    /// `complete: false` records a time limit.
+    public init(candidates: [ICECandidate], complete: Bool) { self.init(candidates: candidates, gaps: complete ? [] : [.timedOut]) }
+}
+
+/// Collects the candidate lines the page reports one at a time. What arrived before a time limit is kept, and
+/// anything dropped (over the limits) or unreadable is recorded so the gathering is not reported as complete.
+public struct WebRTCCandidateCollector: Sendable, Equatable {
+    public static let maxCandidates = 50
+    public static let maxLineLength = 300
+
+    public private(set) var candidates: [ICECandidate] = []
+    public private(set) var gaps: Set<WebRTCGathering.Gap> = []
+
+    public init() {}
+
+    /// A line over the length limit is dropped whole (a cut line could yield a wrong address), never parsed.
+    public mutating func add(_ line: String) {
+        guard line.count <= Self.maxLineLength, candidates.count < Self.maxCandidates else { gaps.insert(.truncated); return }
+        guard let candidate = ICECandidate(line) else { gaps.insert(.unparsed); return }
+        candidates.append(candidate)
+    }
+
+    /// A message that should have carried a candidate line but did not.
+    public mutating func addUnreadable() { gaps.insert(.unparsed) }
+
+    /// `endedBy` nil: the page saw the end of gathering. Otherwise what ended it early (`.timedOut`, `.failed`).
+    public func gathering(endedBy gap: WebRTCGathering.Gap?) -> WebRTCGathering {
+        var all = gaps
+        if let gap { all.insert(gap) }
+        return WebRTCGathering(candidates: candidates, gaps: all)
+    }
 }
 
 /// Everything one leak check observed; addresses only, no page content.
@@ -73,16 +128,19 @@ public struct LeakObservations: Sendable, Equatable {
     /// False when the page's gathering hit its time limit: the candidates are what it had by then, so a missing
     /// address proves nothing (an address it did see still counts).
     public var webRTCComplete: Bool
+    /// Why the WebRTC candidates are incomplete (time limit, truncation, unreadable lines); any entry also
+    /// makes the gathering incomplete.
+    public var webRTCGaps: Set<WebRTCGathering.Gap>
     /// DNS resolver per query name (nil: no answer).
     public var dns: [String: DNSWhoami.Answer?]
     /// Geo of every address involved, by address.
     public var geo: [String: IPGeo]
 
     public init(tunnel: TunnelState, egress: [EgressObservation.Source: EgressObservation?] = [:], stun: [String: STUN.Endpoint?] = [:],
-                webRTC: [ICECandidate]? = nil, webRTCComplete: Bool = true, dns: [String: DNSWhoami.Answer?] = [:],
-                geo: [String: IPGeo] = [:]) {
+                webRTC: [ICECandidate]? = nil, webRTCComplete: Bool = true, webRTCGaps: Set<WebRTCGathering.Gap> = [],
+                dns: [String: DNSWhoami.Answer?] = [:], geo: [String: IPGeo] = [:]) {
         self.tunnel = tunnel; self.egress = egress; self.stun = stun; self.webRTC = webRTC; self.webRTCComplete = webRTCComplete
-        self.dns = dns; self.geo = geo
+        self.webRTCGaps = webRTCGaps; self.dns = dns; self.geo = geo
     }
 }
 
@@ -201,9 +259,75 @@ public enum LeakAnalysis {
     /// at all. A probe that did not finish might have seen another address, so its check cannot be clear.
     static func unfinishedUDPProbes(_ o: LeakObservations) -> [String] {
         var unfinished = STUN.servers.map { $0.name }.filter { name in (o.stun[name] ?? nil) == nil }
+        let reasons = webRTCIncompleteReasons(o)
         if o.webRTC == nil { unfinished.append("网页 WebRTC") }
-        else if !o.webRTCComplete { unfinished.append("网页 WebRTC（到时限仍没有收集完）") }
+        else if !reasons.isEmpty { unfinished.append("网页 WebRTC（" + reasons.joined(separator: "、") + "）") }
         return unfinished
+    }
+
+    /// Why the page's WebRTC candidates are not the complete set; empty when gathering finished with nothing
+    /// dropped. A gathering marked incomplete without a recorded reason reads as a time limit.
+    public static func webRTCIncompleteReasons(_ o: LeakObservations) -> [String] {
+        if o.webRTCGaps.isEmpty { return o.webRTCComplete ? [] : [WebRTCGathering.Gap.timedOut.summary] }
+        return WebRTCGathering.Gap.allCases.filter { o.webRTCGaps.contains($0) }.map(\.summary)
+    }
+
+    /// Where a public UDP address was seen. The app's own STUN queries and the web page's WebRTC are kept apart:
+    /// only the page's candidates are what a website can read directly.
+    enum UDPSource: Int, CaseIterable, Sendable {
+        case nativeSTUN, webHost, webReflexive, webRelay
+
+        var label: String {
+            switch self {
+            case .nativeSTUN: "App 原生 STUN"
+            case .webHost: "网页 WebRTC 本机（host）候选"
+            case .webReflexive: "网页 WebRTC 反射（srflx）候选"
+            case .webRelay: "网页 WebRTC 中继（relay）候选"
+            }
+        }
+
+        var isWeb: Bool { self != .nativeSTUN }
+    }
+
+    /// Every address UDP showed beyond the local network, with where it was seen: every STUN answer and every
+    /// reflexive or relay candidate (public or not: a STUN server on the internet should only ever see a public
+    /// address, so any other answer is unexplained), and the public host candidates, which count as much as
+    /// server-reflexive ones because the page reads them directly. Private host candidates are the LAN check's.
+    static func udpAddresses(_ o: LeakObservations) -> [String: Set<UDPSource>] {
+        var out: [String: Set<UDPSource>] = [:]
+        for case let endpoint? in o.stun.values {
+            out[endpoint.address, default: []].insert(.nativeSTUN)
+        }
+        for candidate in o.webRTC ?? [] where !candidate.isMDNS {
+            if candidate.kind == .host && !IPAddressText.isPublic(candidate.address) { continue }
+            let source: UDPSource = switch candidate.kind {
+            case .host: .webHost
+            case .srflx, .prflx: .webReflexive
+            case .relay: .webRelay
+            }
+            out[candidate.address, default: []].insert(source)
+        }
+        return out
+    }
+
+    /// "App 原生 STUN：A；网页 WebRTC 本机（host）候选：B": the given addresses grouped by where they were seen.
+    static func describeUDP(_ ips: [String], _ sources: [String: Set<UDPSource>], _ o: LeakObservations) -> String {
+        let parts: [String] = UDPSource.allCases.compactMap { source in
+            let seen = ips.filter { sources[$0]?.contains(source) == true }
+            return seen.isEmpty ? nil : source.label + "：" + describe(seen, o)
+        }
+        return parts.isEmpty ? "未取到" : parts.joined(separator: "；")
+    }
+
+    /// Addresses sent for a geo lookup, at most `limit`: the web exits and DNS resolvers first (the DNS and IPv6
+    /// checks compare their geo), then every public UDP address, WebRTC host candidates included.
+    public static func geoLookupAddresses(_ o: LeakObservations, limit: Int = 12) -> [String] {
+        var first = Set<String>()
+        for case let observation? in o.egress.values where observation.source != .ipipDomestic { first.insert(observation.ip) }
+        for case let answer? in o.dns.values { first.insert(answer.resolver) }
+        let udp = Set(udpAddresses(o).keys).filter { IPAddressText.isPublic($0) }
+        let ordered = first.filter { IPAddressText.isPublic($0) }.sorted() + udp.subtracting(first).sorted()
+        return Array(ordered.prefix(limit))
     }
 
     /// DNS diagnostic names with no answer (or never queried).
@@ -215,41 +339,59 @@ public enum LeakAnalysis {
         var out: [LeakFinding] = []
         let unfinished = unfinishedUDPProbes(o)
         let httpsIPs = Set(https.map(\.ip))
-        let stunIPs: [String] = o.stun.values.compactMap { $0?.address }
         let candidates: [ICECandidate] = o.webRTC ?? []
-        let reflexive: [String] = candidates.filter { $0.kind == .srflx && !$0.isMDNS }.map(\.address)
-        let udp = Set(stunIPs + reflexive).filter { IPAddressText.isPublic($0) }
-        // Compared within one family: a v6 STUN answer is not a leak just because HTTPS went over v4.
+        let sources = udpAddresses(o)
+        let udp = Set(sources.keys)
+        // Compared within one family: a v6 STUN answer is not a leak just because HTTPS went over v4. A relay
+        // address belongs to a relay server (the page configures none), so it is never compared with the exit,
+        // and neither is a non-public answer (it cannot be anyone's internet exit).
         let httpsFamilies = Set(httpsIPs.compactMap { IPAddressText.family($0) })
-        let unexpected = udp.filter { ip in
-            guard let family = IPAddressText.family(ip), httpsFamilies.contains(family) else { return false }
-            return !httpsIPs.contains(ip)
-        }.sorted()
+        let comparable = udp.filter { ip in
+            guard IPAddressText.isPublic(ip), let family = IPAddressText.family(ip), httpsFamilies.contains(family) else { return false }
+            return sources[ip]?.contains { $0 != .webRelay } == true
+        }
+        let unexpected = comparable.filter { !httpsIPs.contains($0) }.sorted()
+        let matched = comparable.filter { httpsIPs.contains($0) }.sorted()
+        // Every address must be explained (equal to a web exit). Any that cannot be compared keeps the
+        // check from being clear, whichever family it is in and whichever probe saw it.
+        let uncompared = udp.subtracting(comparable).sorted()
+        let uncomparedText = uncompared.isEmpty ? "" : "还有无法与网页出口比较的地址（" + describeUDP(uncompared, sources, o)
+            + "；网页出口没有同一地址族的地址，或是中继地址、非公网地址）"
 
-        let comparable = udp.filter { ip in IPAddressText.family(ip).map { httpsFamilies.contains($0) } ?? false }
         if httpsIPs.isEmpty {
             out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
                                    detail: "没有取到网页（HTTPS）出口，无法比较 UDP 是否走了别的出口。"))
         } else if !unexpected.isEmpty {
-            let seen = "通过 UDP（STUN / WebRTC）看到的地址：" + describe(unexpected, o)
-            let web = "，网页（HTTPS）看到的是：" + describe(httpsIPs.sorted(), o)
-            let meaning = tunnelOn
-                ? "。开着 VPN / 代理时，说明 UDP 流量没有走代理，网页里的 WebRTC 会暴露这个地址。"
-                : "。没有开 VPN / 代理时，通常是运营商对 UDP 用了不同的出口，不算泄漏。"
+            let seen = "通过 UDP 看到、与网页出口不同的地址：" + describeUDP(unexpected, sources, o)
+            let web = "。网页（HTTPS）看到的是：" + describe(httpsIPs.sorted(), o)
+            let byPage = unexpected.contains { ip in sources[ip]?.contains { $0.isWeb } == true }
+            let byApp = unexpected.contains { ip in sources[ip]?.contains(.nativeSTUN) == true }
+            var meaning: String
+            if tunnelOn {
+                meaning = "。开着 VPN / 代理时"
+                if byPage { meaning += "，网页里的 WebRTC 已经能直接读到标为「网页 WebRTC」的地址" }
+                if byApp { meaning += (byPage ? "；" : "，") + "App 原生 STUN 看到的地址说明 UDP 流量没有走代理，网页里的 WebRTC 也可能暴露它" }
+                meaning += "。"
+            } else {
+                meaning = "。没有开 VPN / 代理时，通常是运营商对 UDP 用了不同的出口，或本机有多个公网地址，不算泄漏。"
+            }
+            if !uncompared.isEmpty { meaning += "另外" + uncomparedText + "。" }
             out.append(LeakFinding(kind: .webRTC, severity: tunnelOn ? .warning : .info,
                                    title: tunnelOn ? "WebRTC / UDP 可能泄漏真实 IP" : "UDP 出口与网页出口不同",
                                    detail: seen + web + meaning))
-        } else if !comparable.isEmpty, !unfinished.isEmpty {
+        } else if !uncompared.isEmpty {
+            let known = matched.isEmpty ? "" : "可以比较的 UDP 地址与网页出口一致（" + describeUDP(matched, sources, o) + "），但"
+            let pending = unfinished.isEmpty ? "" : "此外" + unfinished.joined(separator: "、") + "没有完成。"
             out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
-                                   detail: "已取到的 UDP 地址与网页出口一致（" + describe(comparable.sorted(), o) + "），但"
+                                   detail: known + uncomparedText + "，这些地址是否绕过 VPN / 代理无法判断。" + pending))
+        } else if !matched.isEmpty, !unfinished.isEmpty {
+            out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
+                                   detail: "已取到的 UDP 地址与网页出口一致（" + describeUDP(matched, sources, o) + "），但"
                                     + unfinished.joined(separator: "、") + "没有完成，它们可能看到别的地址，不能判断。"))
-        } else if !comparable.isEmpty {
+        } else if !matched.isEmpty {
             out.append(LeakFinding(kind: .webRTC, severity: .clear, title: "WebRTC / UDP 未发现异常",
-                                   detail: "STUN 和网页 WebRTC 都完成了，UDP 看到的地址与网页出口一致：" + describe(comparable.sorted(), o) + "。"))
-        } else if !udp.isEmpty {
-            out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
-                                   detail: "UDP 只取到与网页出口不同地址族的地址（" + describe(udp.sorted(), o)
-                                    + "），两者无法比较。"))
+                                   detail: "STUN 和网页 WebRTC 都完成了，看到的公网地址都与网页出口一致："
+                                    + describeUDP(matched, sources, o) + "。"))
         } else {
             out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
                                    detail: "STUN 没有回应，网页里的 WebRTC 也没有给出公网地址。可能是 UDP 被拦截，也可能是探测超时或失败，无法判断 UDP 是否绕过。"))
@@ -358,15 +500,11 @@ public struct LeakCheckRunner: Sendable {
         let gathered = await gathering
         observations.webRTC = gathered?.candidates
         observations.webRTCComplete = gathered?.complete ?? false
+        observations.webRTCGaps = gathered?.gaps ?? []
         if Task.isCancelled { throw .cancelled }
 
-        var addresses = Set<String>()
-        for case let observation? in observations.egress.values where observation.source != .ipipDomestic { addresses.insert(observation.ip) }
-        for case let endpoint? in observations.stun.values { addresses.insert(endpoint.address) }
-        for case let answer? in observations.dns.values { addresses.insert(answer.resolver) }
-        for candidate in observations.webRTC ?? [] where candidate.kind == .srflx && !candidate.isMDNS { addresses.insert(candidate.address) }
         let lookup = egress
-        let publicAddresses = addresses.filter { IPAddressText.isPublic($0) }.sorted().prefix(12)
+        let publicAddresses = LeakAnalysis.geoLookupAddresses(observations)
         observations.geo = await withTaskGroup(of: IPGeo?.self, returning: [String: IPGeo].self) { group in
             for ip in publicAddresses { group.addTask { await lookup.geo(ip) } }
             var geo: [String: IPGeo] = [:]
