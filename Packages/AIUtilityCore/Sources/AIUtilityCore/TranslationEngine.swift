@@ -5,41 +5,140 @@ public struct PrivacyPolicy: Sendable {
     public init(redactEmails: Bool = true) { self.redactEmails = redactEmails }
 }
 
+/// One detector for both protection paths: user text is replaced by restorable placeholders (`RedactedText`), and the
+/// editable prompt is refused when saved and has matches replaced before every request (`TranslationPrompts`).
+/// Matches saved provider keys exactly and common credential shapes by pattern; it cannot find every secret.
+enum SensitiveContent {
+    /// Credential shapes. Token patterns require a digit so ordinary words ("bearer bonds", "key-management") stay readable.
+    /// Matches start at an ASCII boundary (`(?<![A-Za-z0-9])`) rather than `\b`: ICU counts CJK ideographs and kana as
+    /// word characters, so `\b` would miss a key typed straight after Chinese or Japanese text ("密钥sk-…").
+    static let credentialPatterns: [String] = [
+        // Authorization header value: at least 16 token characters including a digit.
+        #"(?i)(?<![A-Za-z0-9])Bearer\s+(?=[A-Za-z0-9._~+/=-]{16,})(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]+"#,
+        // OpenAI / DeepSeek / Anthropic ("sk-", "sk-proj-", "sk-ant-") and similar sk- keys.
+        #"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{8,}"#,
+        // Underscore-style live/test keys ("sk_live_…", "pk_test_…", "rk_live_…").
+        #"(?<![A-Za-z0-9])(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}"#,
+        // Generic key-like prefixes ("key-…", "api_…", "token-…", "secret_…") followed by an unbroken run of 16+ letters
+        // and digits including a digit; snake_case identifiers such as "api_v2_endpoint_reference" are not keys.
+        #"(?i)(?<![A-Za-z0-9])(?:key|api|token|secret)[-_](?=[A-Za-z]*[0-9])[A-Za-z0-9]{16,}"#,
+        // Well-known vendor formats: AWS access key IDs, GitHub, Google API, Slack, Hugging Face tokens.
+        #"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"#,
+        #"(?<![A-Za-z0-9])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}"#,
+        #"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"#,
+        #"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}"#,
+        #"(?<![A-Za-z0-9])xox[abposr]-[A-Za-z0-9-]{10,}"#,
+        #"(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}"#,
+        // JSON Web Tokens.
+        #"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#,
+        // "api_key: …", "password=…" style assignments whose value has at least 8 characters including a digit.
+        #"(?i)(?<![A-Za-z0-9])(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|secret[_ -]?key|client[_ -]?secret|password|passwd)\s*[:=]\s*["']?(?=[^\s"']{8,})(?=[^\s"'0-9]*[0-9])[^\s"']+"#,
+        // Any other long opaque token: an unbroken run of 32+ letters and digits mixing both, e.g. a key pasted without
+        // its prefix. Hyphen/underscore-joined words ("IMG_20240101_…", "part-2-…-edition") and dashed UUIDs are not.
+        // A hex digest (git SHA, SHA-256) looks the same as a hex key and is matched too.
+        #"(?<![A-Za-z0-9])(?=[A-Za-z0-9]{32,}(?![A-Za-z0-9]))(?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9]+"#
+    ]
+    /// The lookbehind starts a match only at the beginning of a local-part run (same matches, no quadratic rescans of a
+    /// long run without "@").
+    static let emailPattern = #"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"#
+
+    /// Sorted, non-overlapping ranges of `text` holding a saved key, a credential-shaped string or (optionally) an email.
+    static func ranges(in text: String, keys: [APIKey], redactEmails: Bool) -> [Range<String.Index>] {
+        var found: [Range<String.Index>] = []
+        for key in keys {
+            key.withValue { secret in
+                guard !secret.isEmpty else { return }
+                var start = text.startIndex
+                while start < text.endIndex,
+                      let match = text.range(of: secret, options: .literal, range: start..<text.endIndex) {
+                    found.append(match); start = match.upperBound
+                }
+            }
+        }
+        var patterns = credentialPatterns
+        if redactEmails { patterns.append(emailPattern) }
+        let whole = NSRange(text.startIndex..., in: text)
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            for match in regex.matches(in: text, range: whole) {
+                if let range = Range(match.range, in: text), !range.isEmpty { found.append(range) }
+            }
+        }
+        // Overlapping matches (a saved key that is also sk- shaped, "Bearer sk-…") become one protected span.
+        found.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<String.Index>] = []
+        for range in found {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    /// Replaces every match with `replacement` (for text that is sent but never restored, such as the prompt).
+    static func redacted(_ text: String, keys: [APIKey], redactEmails: Bool, replacement: String) -> String {
+        var output = ""
+        var cursor = text.startIndex
+        for range in ranges(in: text, keys: keys, redactEmails: redactEmails) {
+            output.append(contentsOf: text[cursor..<range.lowerBound])
+            output.append(replacement)
+            cursor = range.upperBound
+        }
+        output.append(contentsOf: text[cursor...])
+        return output
+    }
+}
+
+extension TranslationPrompts {
+    /// Pattern check for an editable prompt (credential shapes, bearer tokens and emails). The settings page uses it to
+    /// warn about an already saved prompt; saving runs the full check, which also includes every saved provider key.
+    public static func containsSensitiveContent(_ prompt: String) -> Bool {
+        !SensitiveContent.ranges(in: prompt, keys: [], redactEmails: true).isEmpty
+    }
+
+    /// The prompt as it is sent: everything the detector finds is replaced, even in a prompt saved before the check existed.
+    static func redactedForRequest(_ prompt: String, keys: [APIKey], policy: PrivacyPolicy) -> String {
+        SensitiveContent.redacted(prompt, keys: keys, redactEmails: policy.redactEmails, replacement: "<redacted>")
+    }
+}
+
 struct RedactedText: Sendable {
     let text: String
     private let replacements: [String: String]
     private let prefix: String
 
     init(_ input: String, key: APIKey, policy: PrivacyPolicy) {
+        self.init(input, keys: [key], policy: policy)
+    }
+
+    /// Every occurrence gets its own placeholder, even when the same secret appears several times, so restoring can
+    /// require each placeholder exactly once.
+    init(_ input: String, keys: [APIKey], policy: PrivacyPolicy) {
         let prefix = "AIU_SECRET_" + UUID().uuidString.replacingOccurrences(of: "-", with: "") + "_"
-        var text = input
+        var text = ""
         var replacements: [String: String] = [:]
-        func replace(_ secret: String) {
-            guard !secret.isEmpty, text.contains(secret) else { return }
+        var cursor = input.startIndex
+        for range in SensitiveContent.ranges(in: input, keys: keys, redactEmails: policy.redactEmails) {
             let marker = "[" + prefix + String(replacements.count) + "]"
-            text = text.replacingOccurrences(of: secret, with: marker)
-            replacements[marker] = secret
+            text.append(contentsOf: input[cursor..<range.lowerBound])
+            text.append(marker)
+            replacements[marker] = String(input[range])
+            cursor = range.upperBound
         }
-        key.withValue { replace($0) }
-        // A bearer token is at least 16 token characters including a digit; ordinary English such as
-        // "bearer instruments" or "Bearer bonds" stays readable and translatable.
-        var patterns = [#"(?i)\bBearer\s+(?=[A-Za-z0-9._~+/=-]{16,})(?=[A-Za-z._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]+"#,
-                        #"\bsk-[A-Za-z0-9_-]{8,}"#]
-        if policy.redactEmails { patterns.append(#"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"#) }
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
-            let secrets = matches.compactMap { Range($0.range, in: text).map { String(text[$0]) } }
-            secrets.forEach { replace($0) }
-        }
+        text.append(contentsOf: input[cursor...])
         self.text = text; self.replacements = replacements; self.prefix = prefix
     }
 
     func restore(_ output: String) throws -> String {
+        // Fail closed unless every placeholder survives exactly once: a dropped one would lose protected source data,
+        // a copied one would put the secret into the translation more often than in the source.
+        for marker in replacements.keys {
+            guard output.components(separatedBy: marker).count == 2 else { throw AIUtilityError.privacyViolation }
+        }
         var result = output
-        // Missing/modified markers must not silently destroy protected source data.
         for (marker, secret) in replacements {
-            guard result.contains(marker) else { throw AIUtilityError.privacyViolation }
             result = result.replacingOccurrences(of: marker, with: secret)
         }
         guard !result.contains(prefix) else { throw AIUtilityError.privacyViolation }
@@ -125,6 +224,26 @@ public struct TranslationEngine: Sendable {
                                  provider: provider, feature: feature, maxOutputTokens: maxOutputTokens, timeout: timeout)
     }
 
+    /// Settings entry point for a custom prompt. Refuses (`privacyViolation`) a prompt containing any saved provider
+    /// key, a credential-shaped string or an email, so it never reaches the ordinary preferences file; the previously
+    /// saved prompt stays. Throws `notConfigured` when the engine has no preferences store.
+    public func savePrompt(_ prompt: String, for feature: TranslationFeature) async throws {
+        guard let preferences else { throw AIUtilityError.notConfigured }
+        let keys = await savedKeys()
+        try await preferences.savePrompt(prompt, for: feature, rejecting: keys)
+    }
+
+    /// Keys saved for every provider; a provider without a key (or an unreadable record) is skipped.
+    private func savedKeys() async -> [APIKey] {
+        var keys: [APIKey] = []
+        for provider in ProviderID.allCases {
+            if let configuration = try? await configurations.savedConfiguration(provider: provider) {
+                keys.append(configuration.key)
+            }
+        }
+        return keys
+    }
+
     private func validateText(_ text: String) throws {
         guard !Task.isCancelled else { throw AIUtilityError.cancelled }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -135,10 +254,13 @@ public struct TranslationEngine: Sendable {
                          feature: TranslationFeature, maxOutputTokens: Int?, timeout: TimeInterval) async throws -> String {
         let (config, revision) = try await configurations.snapshot(provider: provider, feature: feature)
         guard let model = config.models[feature] else { throw AIUtilityError.notConfigured }
-        let redacted = RedactedText(text, key: config.key, policy: privacy)
+        // The current key and every other saved provider key are protected, in the text and in the prompt.
+        var keys = await savedKeys()
+        keys.insert(config.key, at: 0)
+        let redacted = RedactedText(text, keys: keys, policy: privacy)
         let prompt = try await preferences?.prompt(for: feature) ?? TranslationPrompts.defaults(for: feature)
-        // Do not send a credential if it was accidentally pasted into an editable prompt.
-        let safePrompt = config.key.withValue { prompt.replacingOccurrences(of: $0, with: "<redacted credential>") }
+        // Same detector as the text; a prompt saved before the save-time check existed is still cleaned here.
+        let safePrompt = TranslationPrompts.redactedForRequest(prompt, keys: keys, policy: privacy)
         let reasoning = try await preferences?.reasoningSettings(provider: provider, model: model)
         let request = try GenerationRequest(model: model,
             instructions: TranslationPrompts.instructions(prompt: safePrompt, source: source, target: target),

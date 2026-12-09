@@ -42,7 +42,7 @@ import AIUtilityAppleServices
 
 // services 是 App 已持有的唯一 AIUtilityServices。
 let prompt = try await services.preferences.prompt(for: .videoSubtitle)
-try await services.preferences.savePrompt(editedPrompt, for: .videoSubtitle)
+try await services.translation.savePrompt(editedPrompt, for: .videoSubtitle) // 会拒绝疑似凭据或邮箱
 try await services.preferences.restoreDefaultPrompt(for: .videoSubtitle)
 let languages = TranslationLanguages(source: .japanese, target: .english)
 try await services.preferences.saveLanguages(languages, for: .videoSubtitle)
@@ -203,3 +203,14 @@ bash scripts/ci_app.sh
 - Core 新增公开类型 `KeyCheckTracker`（纯逻辑，无 I/O）：每家供应商一个配置版本，`configurationChanged(_:)` 在每次提交的保存、替换 Key、切换模型、删除后递增；`begin(_:)` 发起检测并取代同一家仍在进行的旧检测；`finish(_:)` 只接受同一家最新一次、且发起后配置版本未变的检测结果。App 的 Key 状态（首页胶囊、设置页「Key 状态」）用它丢弃过期结果，检测本身另外比对 `ConfigurationCoordinator.bindingRevision(provider:)` 前后是否一致。现有接口未改。
 
 - 2026-12-06：字幕已确认边界对齐到改写文本后，如果落在一个词中间（例如已确认的 world 被改写成 worlds、We 被改写成 We'll），边界移到这个词的末尾，下一段不再以已确认词的残片开头；不用空格分词的文字（中日文）不延伸。实际入口同样处理：停顿时 flush 出的段落以一个词结尾（如 world），之后识别把这个词补长（worlds），补上的字母归入已确认的词，不会作为下一段的开头；长度到上限的强制切分不受影响。
+
+## 提示词与正文的隐私保护（2026-12-09，Astra 复核 P1-02、#12、#5）
+
+- 正文和提示词共用一套检测（Core 内部 `SensitiveContent`）：所有供应商已保存的 Key（原文精确匹配）、Bearer 令牌、`sk-` / `sk_live` / `sk_test` 等、`key-` / `api_` / `token-` / `secret_` 加 16 位以上含数字的串、AWS / GitHub / Google / Slack / Hugging Face / JWT 常见格式、`api_key: …` / `password=…` 赋值写法、连续 32 位以上且字母数字混合的串、邮箱。边界按 ASCII 判断，中日文后面紧跟的 Key 也能找到；只提到「API key」「token」「password」等词而不带值的提示词不会命中。
+- 保存提示词：设置页改为调用新增的 `TranslationEngine.savePrompt(_:for:)`，它把所有已保存 Key 带进检查；`TranslationPreferences.savePrompt(_:for:rejecting:)` 新增带默认值的参数，命中时在读写文件之前抛 `.privacyViolation`，原提示词逐字节不变。新增 `TranslationPrompts.containsSensitiveContent(_:)`，设置页读到旧的可疑提示词时显示警告。
+- 发送前：提示词也走同一套检测，命中处替换为 `<redacted>`，以前存下的可疑提示词也会被清理。正文脱敏的保护范围从「当前 Key」扩大到所有已保存 Key 和上面的格式规则。
+- 占位符：`RedactedText` 每一次出现分配独立占位符（新增 `init(_:keys:policy:)`，旧 `init(_:key:policy:)` 保留）；恢复时每个占位符必须恰好出现一次，丢失、重复、改写或编造都按 `.privacyViolation` 拒绝整次结果。
+- 已知取舍：git SHA、SHA-256、不带横线的 32 位 UUID、长 base64 这类串和无前缀的 hex Key 区分不开，正文里会被替换成占位符再恢复，提示词里会被拒绝保存；占位符越多，模型改坏占位符导致整次失败的可能越大，需用真实请求观察。每次翻译会读取各供应商已保存的 Key，字幕高频翻译时的延迟需真机测量。
+- 设置页提示词编辑：新增公开的 `TranslationPromptEditor`，每个功能各存一份草稿，读取 / 保存 / 恢复带凭证，只有该功能最新一次操作的结果写回；保存或恢复进行中锁定功能选择器和编辑框；另一个功能有未保存修改时会提示。
+- 测试：`PromptPrivacyTests`（11 项）。原有隐私测试未删除或放宽。
+

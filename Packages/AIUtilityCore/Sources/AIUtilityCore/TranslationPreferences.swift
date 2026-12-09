@@ -89,9 +89,15 @@ public actor TranslationPreferences {
     public func prompt(for feature: TranslationFeature) throws -> String {
         try load().features[feature.rawValue]?.prompt ?? TranslationPrompts.defaults(for: feature)
     }
-    public func savePrompt(_ prompt: String, for feature: TranslationFeature) throws {
+    /// Refuses (`privacyViolation`) a prompt that looks like it contains a credential or an email, and any of the
+    /// `credentials` passed in, before anything is written; the previously saved prompt stays. The settings page saves
+    /// through `TranslationEngine.savePrompt`, which passes every saved provider key here.
+    public func savePrompt(_ prompt: String, for feature: TranslationFeature, rejecting credentials: [APIKey] = []) throws {
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               prompt.utf8.count <= 4096 else { throw AIUtilityError.invalidRequest }
+        guard SensitiveContent.ranges(in: prompt, keys: credentials, redactEmails: true).isEmpty else {
+            throw AIUtilityError.privacyViolation
+        }
         var value = try load()
         var setting = value.features[feature.rawValue] ?? FeaturePreferences(prompt: nil, languages: TranslationLanguages())
         setting.prompt = prompt; value.features[feature.rawValue] = setting
@@ -159,5 +165,86 @@ public actor TranslationPreferences {
         do { try store.write(JSONEncoder().encode(value), to: .translationPreferences) }
         catch { throw AIUtilityError.storageFailure }
         document = value
+    }
+}
+
+/// Settings-page editing state for the per-feature prompts. Draft, last saved value and running operation are kept per
+/// feature, so switching features never drops an unsaved draft, and every asynchronous load / save / restore result is
+/// applied only to the feature that started it, and only while no newer operation for that feature has started.
+public struct TranslationPromptEditor: Sendable {
+    public enum Kind: Sendable { case load, save, restore }
+    public struct Ticket: Sendable, Equatable {
+        public let feature: TranslationFeature
+        public let kind: Kind
+        let serial: UInt64
+    }
+
+    private var drafts: [TranslationFeature: String] = [:]
+    private var saved: [TranslationFeature: String] = [:]
+    private var running: [TranslationFeature: Ticket] = [:]
+    private var serial: UInt64 = 0
+    public init() {}
+
+    public func text(for feature: TranslationFeature) -> String { drafts[feature] ?? "" }
+    public func isLoaded(_ feature: TranslationFeature) -> Bool { saved[feature] != nil }
+    public func isRunning(_ feature: TranslationFeature) -> Bool { running[feature] != nil }
+    /// A save or restore is in progress: the feature picker stays locked until it finishes.
+    public var isWriting: Bool { running.values.contains { $0.kind != .load } }
+    public func hasUnsavedChanges(_ feature: TranslationFeature) -> Bool {
+        guard let value = saved[feature] else { return false }
+        return drafts[feature] != value
+    }
+    public var featuresWithUnsavedChanges: [TranslationFeature] { TranslationFeature.allCases.filter { hasUnsavedChanges($0) } }
+    public func canSave(_ feature: TranslationFeature) -> Bool {
+        isLoaded(feature) && !isRunning(feature) && hasUnsavedChanges(feature)
+            && !text(for: feature).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Ignored until the feature is loaded and while an operation for it runs (the editor is locked then).
+    public mutating func edit(_ text: String, for feature: TranslationFeature) {
+        guard isLoaded(feature), !isRunning(feature) else { return }
+        drafts[feature] = text
+    }
+
+    /// Nil when the feature is already loaded: returning to it keeps its draft. A newer load supersedes an older one.
+    public mutating func beginLoad(_ feature: TranslationFeature) -> Ticket? {
+        guard !isLoaded(feature) else { return nil }
+        return begin(.load, feature)
+    }
+    /// The ticket and the exact text to persist, or nil when there is nothing to save or an operation is running.
+    public mutating func beginSave(_ feature: TranslationFeature) -> (ticket: Ticket, text: String)? {
+        guard canSave(feature) else { return nil }
+        return (begin(.save, feature), text(for: feature))
+    }
+    public mutating func beginRestore(_ feature: TranslationFeature) -> Ticket? {
+        guard isLoaded(feature), !isRunning(feature) else { return nil }
+        return begin(.restore, feature)
+    }
+
+    /// Applies a successful result for the ticket's own feature: load and restore set draft and saved value, save only
+    /// the saved value (the editor was locked, so the draft is what was saved). Returns false and changes nothing for a
+    /// stale ticket.
+    @discardableResult public mutating func finish(_ ticket: Ticket, value: String) -> Bool {
+        guard running[ticket.feature] == ticket else { return false }
+        running[ticket.feature] = nil
+        saved[ticket.feature] = value
+        switch ticket.kind {
+        case .load, .restore: drafts[ticket.feature] = value
+        case .save: break
+        }
+        return true
+    }
+    /// Ends a failed operation; the draft and saved value stay. Returns false for a stale ticket.
+    @discardableResult public mutating func fail(_ ticket: Ticket) -> Bool {
+        guard running[ticket.feature] == ticket else { return false }
+        running[ticket.feature] = nil
+        return true
+    }
+
+    private mutating func begin(_ kind: Kind, _ feature: TranslationFeature) -> Ticket {
+        serial &+= 1
+        let ticket = Ticket(feature: feature, kind: kind, serial: serial)
+        running[feature] = ticket
+        return ticket
     }
 }

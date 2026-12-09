@@ -76,7 +76,7 @@ import AIUtilityCore
             UtilityCard {
                 Text("调用与隐私").font(.headline)
                 Text(budget).font(.subheadline)
-                Text("Key 不写入普通偏好或日志。截图本地识别，仅主动提交的文字发送到供应商；当前 Key、常见凭据及邮箱会先按规则脱敏，规则不保证发现所有隐私。")
+                Text("Key 不写入普通偏好或日志。截图本地识别，仅主动提交的文字发送到供应商；所有已保存的 Key、常见凭据及邮箱会先按规则脱敏，提示词里有这类内容时不会保存；规则不保证发现所有隐私。")
                     .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
                 Button("刷新会话预算") { Task { await refreshBudget() } }
             }
