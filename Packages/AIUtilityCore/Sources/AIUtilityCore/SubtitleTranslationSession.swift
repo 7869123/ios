@@ -39,7 +39,13 @@ struct SubtitleSegmenter: Sendable {
     private var utterance: UUID?
     private var sequence: UInt64 = 0
     private var hypothesis = ""
+    /// Character offset in `hypothesis` up to which text is handled: published, or skipped as part of it.
     private var consumed = 0
+    /// Character offset in `hypothesis` where the actually published content ends (`published <= consumed`).
+    /// Letters absorbed into the last published word ("day" heard as "daydreaming") and the whitespace or closing
+    /// punctuation skipped after a mapped boundary lie between the two. They were never sent, so a later hypothesis
+    /// that withdraws them ("Good day now.") is aligned against the published content, not against that tail.
+    private var published = 0
     /// The last emitted segment ended where the hypothesis ended, inside a word ("Hello world" flushed while
     /// still being spoken). If the recognizer then extends that word ("worlds"), its new letters belong to the
     /// confirmed word and must not start the next segment.
@@ -63,23 +69,32 @@ struct SubtitleSegmenter: Sendable {
                 output += drain(stableCount: hypothesis.count, final: true)
                 retire(old)
             }
-            utterance = value.utteranceID; sequence = 0; hypothesis = ""; consumed = 0; openWordAtBoundary = false
+            utterance = value.utteranceID; sequence = 0; hypothesis = ""; consumed = 0; published = 0
+            openWordAtBoundary = false
             lastChanged = value.timestamp; lastTimestamp = value.timestamp
         } else if value.sequence <= sequence || value.timestamp < lastTimestamp {
             duplicateEvents += 1; return []
         }
-        let committed = String(hypothesis.prefix(consumed))
+        var committed = String(hypothesis.prefix(consumed))
+        let publishedText = String(hypothesis.prefix(published))
+        if published < consumed, !value.text.hasPrefix(committed), value.text.hasPrefix(publishedText) {
+            // The recognizer withdrew only the unpublished tail (letters absorbed into the last published word,
+            // or skipped punctuation). Go back to the published end; what follows it now is new content, and
+            // letters that again lengthen the published word are absorbed once more.
+            consumed = published; committed = publishedText
+            openWordAtBoundary = Self.endsInsideWord(Array(value.text), at: published)
+        }
         guard value.text.hasPrefix(committed) else {
-            if let boundary = Self.confirmedBoundary(committed: committed, in: value.text) {
+            if let mapped = Self.alignedBoundary(committed: publishedText, in: value.text) {
                 // Only punctuation, case or a few words inside the confirmed region changed. That region stays
                 // published as is and is never sent again; whatever follows the mapped boundary is new content.
-                hypothesis = value.text; consumed = boundary
-                openWordAtBoundary = boundary == value.text.count && Self.endsInsideWord(Array(value.text), at: boundary)
+                hypothesis = value.text; consumed = mapped.consumed; published = mapped.published
+                openWordAtBoundary = consumed == value.text.count && Self.endsInsideWord(Array(value.text), at: consumed)
                 sequence = value.sequence; lastTimestamp = value.timestamp; lastChanged = value.timestamp
                 // A rewritten partial is not stable yet: the next agreeing partial, a flush or the final emits it.
                 guard value.isFinal else { return output }
                 output += drain(stableCount: hypothesis.count, final: true)
-                retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0
+                retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0; published = 0
                 return output
             }
             // The recognizer invalidated this hypothesis, including its uncommitted tail.
@@ -88,7 +103,7 @@ struct SubtitleSegmenter: Sendable {
             sequence = value.sequence; lastTimestamp = value.timestamp; lastChanged = value.timestamp
             duplicateEvents += 1
             if value.isFinal {
-                retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0
+                retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0; published = 0
             }
             return []
         }
@@ -103,7 +118,7 @@ struct SubtitleSegmenter: Sendable {
         }
         output += drain(stableCount: value.isFinal ? hypothesis.count : common, final: value.isFinal)
         if value.isFinal {
-            retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0
+            retire(value.utteranceID); utterance = nil; hypothesis = ""; consumed = 0; published = 0
         }
         return output
     }
@@ -138,10 +153,11 @@ struct SubtitleSegmenter: Sendable {
             // Closing punctuation at the start belongs to the previous, already confirmed sentence.
             let piece = characters[consumed..<boundary].drop(while: { $0.isWhitespace || Self.closingPunctuation.contains($0) })
             let text = String(piece).trimmingCharacters(in: .whitespacesAndNewlines)
-            consumed = boundary
-            // Only a cut at the very end of the hypothesis can be a word still being spoken. A cut at a full window
-            // inside longer text is a forced split whose rest is already in the hypothesis and is sent next.
-            openWordAtBoundary = !windowFull && boundary == characters.count && Self.endsInsideWord(characters, at: boundary)
+            consumed = boundary; published = boundary
+            // Only a cut at the very end of the hypothesis can be a word still being spoken, also when that end
+            // exactly fills the window. A forced cut at a full window inside longer text (boundary before the end)
+            // is a split whose rest is already in the hypothesis and is sent next.
+            openWordAtBoundary = boundary == characters.count && Self.endsInsideWord(characters, at: boundary)
             // A punctuation-only remainder (for example a final that only adds "!") is not a new subtitle.
             if text.contains(where: { Self.isComparable($0) }) { output.append(text) }
         }
@@ -172,6 +188,13 @@ struct SubtitleSegmenter: Sendable {
     /// it safely (then the old invalidation rule applies). Comparison is case-insensitive and ignores whitespace
     /// and punctuation; at most a quarter of the confirmed content characters (and never more than 48) may differ.
     static func confirmedBoundary(committed: String, in text: String) -> Int? {
+        alignedBoundary(committed: committed, in: text)?.consumed
+    }
+
+    /// Same alignment as `confirmedBoundary`. `published` is where the matched confirmed content ends in `text`;
+    /// `consumed` also covers letters that lengthen or respell the last confirmed word and the whitespace or closing
+    /// punctuation after it. Those were never published and may still be withdrawn by a later hypothesis.
+    private static func alignedBoundary(committed: String, in text: String) -> (published: Int, consumed: Int)? {
         let confirmed = Array(committed).filter { isComparable($0) }.map { $0.lowercased() }
         let characters = Array(text)
         var keys: [String] = []
@@ -181,6 +204,10 @@ struct SubtitleSegmenter: Sendable {
         }
         var shared = 0
         while shared < confirmed.count, shared < keys.count, confirmed[shared] == keys[shared] { shared += 1 }
+        // The text only repeats the start of the confirmed content: the recognizer withdrew a confirmed tail
+        // ("Good morning all" → "Good morning "). That tail stays published; aligning it away would send it again
+        // once the recognizer says it again, so the invalidation rule applies instead.
+        guard shared < keys.count || shared == confirmed.count else { return nil }
         var matched = shared
         if shared < confirmed.count {
             let allowed = min(48, confirmed.count / 4)
@@ -188,7 +215,8 @@ struct SubtitleSegmenter: Sendable {
             else { return nil }
             matched += extra
         }
-        var boundary = matched == 0 ? 0 : offsets[matched - 1] + 1
+        let published = matched == 0 ? 0 : offsets[matched - 1] + 1
+        var boundary = published
         // The rewrite may have lengthened or respelled the last confirmed word ("world" → "worlds", "We" → "We'll"):
         // a boundary inside a word moves to the word's end, so no piece of a confirmed word starts the next segment.
         // Scripts written without spaces (CJK) are not extended: each character can be a word of its own.
@@ -198,7 +226,7 @@ struct SubtitleSegmenter: Sendable {
         }
         while boundary < characters.count,
               characters[boundary].isWhitespace || closingPunctuation.contains(characters[boundary]) { boundary += 1 }
-        return boundary
+        return (published, boundary)
     }
 
     /// Banded edit distance between all of `confirmed` and a prefix of `candidate`. Returns the candidate prefix
@@ -335,21 +363,28 @@ public actor SubtitleTranslationSession {
         await pending?.value
         if revision == expected { worker = nil }
     }
+    /// Cancellation is checked before the segmenter moves. After that, advancing the segmenter and queueing its
+    /// segments happen in one step that cannot throw or suspend, so text is never consumed without being queued
+    /// (or counted as dropped).
     public func ingest(_ transcript: SpeechTranscript, session: UUID) throws {
         guard handle == session else { return }
         guard !Task.isCancelled else { throw AIUtilityError.cancelled }
-        try enqueue(segmenter.ingest(transcript), session: session)
+        var next = segmenter
+        let texts = try next.ingest(transcript)
+        segmenter = next
+        enqueue(texts, session: session)
     }
     /// Producer calls this on a ~0.5 s timer for silence-driven segmentation.
     public func flushStable(at time: TimeInterval, session: UUID) throws {
         guard handle == session else { return }
-        try enqueue(segmenter.flush(at: time), session: session)
+        guard !Task.isCancelled else { throw AIUtilityError.cancelled }
+        enqueue(segmenter.flush(at: time), session: session)
     }
     public func metrics() -> SubtitleMetrics {
         SubtitleMetrics(completed: completed, failed: failed, dropped: dropped, duplicateEvents: segmenter.duplicateEvents, pending: queue.count)
     }
-    private func enqueue(_ texts: [String], session: UUID) throws {
-        guard !Task.isCancelled else { throw AIUtilityError.cancelled }
+    /// Must not throw or suspend: callers have already advanced the segmenter for these texts.
+    private func enqueue(_ texts: [String], session: UUID) {
         var discarded = 0
         for text in texts {
             guard queue.count < policy.maxPendingSegments else { discarded += 1; continue }
