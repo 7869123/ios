@@ -102,12 +102,13 @@ import AIUtilityMediaApple
             switch receipt.disposition {
             case .created: break
             case .alreadyQueued: notice = "这个链接已经在队列里。"
-            case .alreadyCompleted: notice = "这个链接已经下载过，可以在下方列表里导出。"
+            case .recheckQueued:
+                notice = "这个链接已经下载过，正在核对内容有没有变化：能确认没变的文件直接沿用，其余重新下载，原来的文件仍可在下方导出。"
             case .retryRequired:
                 // Same link as a failed, cancelled or interrupted task (e.g. after a restart, when links are
                 // no longer in memory): the link is supplied again, so start that task over.
                 try await manager.retry(receipt.id)
-                notice = "已重新开始之前的同一个任务；已保存的文件不会重复下载。"
+                notice = "已重新开始之前的同一个任务；能确认内容没变的已保存文件不会重复下载。"
             }
             return true
         } catch { lastError = error; return false }

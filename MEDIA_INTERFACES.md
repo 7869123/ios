@@ -229,7 +229,7 @@ public enum DownloadState: Sendable, Equatable {
 | DownloadParts | 2026-12-05 新增：completed（已保存的部分数）、total?（最近一次解析出的部分数，未解析为 nil）、files（已保存部分的文件，按部分顺序）。DownloadSnapshot 与 DownloadRecord 新增 `parts: DownloadParts?`（未解析且没有已保存部分、或旧记录为 nil）。一个"部分"是一个输出文件（Pixiv 每页、X 每张图/视频各一个；B站一个链接只下载一个分 P，即一个部分；全部分 P 仍不支持）；Pixiv Ugoira 的 GIF（及保留的原始压缩包）合为一个部分 |
 | DownloadedFile | 文件 ID、安全 fileName、沙盒相对位置、实际字节、媒体种类、可选 fileIdentity（实际下载的 inode 校验值）；Codable/Hashable。文件 URL 按需解析，不持久化绝对主目录 |
 | DownloadRecord | id、安全来源身份/展示信息、最终状态、attempt 摘要、生效选项摘要、输出引用及时间；Codable，不能含任何链接、Cookie、授权头或 resumeData |
-| EnqueueReceipt | id + disposition：created / alreadyQueued / alreadyCompleted / retryRequired。UI 据此提示，不能只返回 ID 隐藏重复情况 |
+| EnqueueReceipt | id + disposition：created / alreadyQueued / recheckQueued / retryRequired（2026-12-09 起 `recheckQueued` 取代 `alreadyCompleted`，见下方「可信版本与重新核对」）。UI 据此提示，不能只返回 ID 隐藏重复情况 |
 | CancelResult | accepted / alreadyTerminal / tooLate / notFound；accepted 只代表取消请求已生效，不声称系统资源已释放 |
 | DownloadCapabilities | 实际可下载的 sources、支持的组装/本地工具能力、supportsDownloadResume、supportsAllBilibiliParts；P1 续传为 false，未实现的全部分 P 为 false，不以预留签名宣称支持 |
 | DeleteResult | Sendable/Equatable 值：任务 id、deleted（本次实际删除的文件）、alreadyMissing（原已缺失）、failed（FileDeletionFailure 列表）；全部已移除或缺失且记录提交成功才算全部删除 |
@@ -306,7 +306,15 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 - **归属一致性**：`MediaManifest.ownershipConflicts()` 在任何会删文件的恢复步骤之前执行，检查归属键是 UUID、文件路径里的任务目录与归属键一致、同一文件（按路径或 ID）不被多个任务声明、journal 属于本任务且不与已提交文件重叠、状态 / 分项 / `legacyFiles` 里的文件都在本任务归属内。有冲突的任务不回滚 journal，`deleteFiles` / `retry` 抛 `integrityMismatch`，不作为去重原件，文件仍可导出；`DownloadQueueSnapshot.ownershipConflicts: [DownloadID]` 报告冲突，App 显示红色提示。
 - **导出**：App 逐个文件调用 `fileURL`，失效文件跳过，其余照常导出，并提示跳过了几个；全部失效才不弹分享。多文件组新增「单个导出」菜单。
 - 测试：`VersionedPartsTests`（5）、`OwnershipTests`（9）。原有测试未改。
-- 已知限制（未改）：去重用的任务身份不含资源版本（加入会让 B 站短链去重失效），所以新任务仍可能被判为一个内容已变化的旧完成任务的重复。
+- ~~已知限制：去重用的任务身份不含资源版本~~：2026-12-09 已按下一节修正。
+
+### 可信版本与重新核对（2026-12-09，复核 `043294a` 的跟进）
+
+- **可信版本**：`MediaComponent` 新增 `contentVersion: String?`（公开 init 带默认值 nil），只由能保证「内容变了标识必变」的解析器填写：Pixiv 原图 / Ugoira 压缩包取 pximg 地址里的更新时间段加文件名（`img/YYYY/MM/DD/hh/mm/ss/<file>`），X 图片取 `/media/NAME`；其余（X 视频、B 站、直链）为 nil。这两条依据的是站点地址规则，没有对实站验证。
+- **分项版本**：`resourceVersion` 改为第 2 版摘要，加入各分项的 `contentVersion`；任一分项没有可信版本时版本为 nil，该分项**不沿用**、重新下载，地址、宽高、估算大小相同也不算。旧版（第 1 版）摘要一律对不上，升级后第一次重试会重新下载（偏安全）。
+- **任务级去重**：解析后判为 `.duplicate(existing:)` 还要求原任务的每个分项键、可信版本都与这次解析一致；否则这次任务自己下载。入队时同一链接已完成且文件完好，不再直接返回旧结果：返回 `recheckQueued`，同一行重新排队、重新解析，版本没变的分项直接沿用（不传输），其余重新下载，旧文件仍归该任务（`retainedFiles`）。没有可信版本的链接（直链等）再次加入会完整重新下载。
+- **回滚失败保留记录**：启动恢复回滚中断保存的文件时，只有已删除、已不存在、或已不是当初发布的文件（被替换）才从 journal 移除；其他失败（权限、I/O 等）留在 journal、继续持久化，不阻断启动。`DownloadSnapshot.pendingRollback: Int` 给出待清理数，App 行上提示；下次启动、`retry`、`deleteFiles` 会再试，`retry` 在仍有残留时抛 `cleanupFailed`；`clearHistory` 不移除仍有残留的行，`deleteFiles` 在残留清完前保留该行。
+- 测试：`TrustedVersionTests`（9）。`QueueTests.duplicatePendingCompletedAndIrrelevantOptions`、`OwnershipTests.deletingOriginalKeepsDuplicateRowThatOwnsFiles` 的预期从 `alreadyCompleted` 改为 `recheckQueued`（前者直链无可信版本，重新下载一次；后者版本未变，不再传输）；测试夹具 `FixtureResolver`、`PagedResolver` 改为给出可信版本，`PagedResolver(trusted: false)` 模拟没有版本的站点。
 
 ### FIFO、重复与“立即取消”
 
@@ -320,7 +328,7 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 - 短链等别名需要到队首解析后才能确定相同内容：若与已有任务的内容、变体及生效选项完全相同，终态 duplicate(existing:)；
   不再传输、不冒充新完成文件。部分重叠媒体的逐文件去重不在 P1 保证内。
 - 不同明确变体或不同生效站点选项属于不同下载选择；DownloadState.duplicate(existing:) 仅用于规范化身份完全一致。
-  输出已丢失不能返回 alreadyCompleted，须提示 retryRequired。
+  输出已丢失不能返回 recheckQueued，须提示 retryRequired。
   clearHistory 后该记录的去重证据一并删除，再次添加可成为新任务；不保留隐形私人历史。
 - **立即取消是逻辑立即可见，不是承诺系统零毫秒停止。** 下一个任务须等待传输确认退出、文件句柄关闭、清理确认；
   确认后无额外队列退避立即调度，但仍服从站点冷却时间。绝不能提前放行造成两次真实下载并行。

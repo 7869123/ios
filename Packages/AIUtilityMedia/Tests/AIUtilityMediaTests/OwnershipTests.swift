@@ -66,9 +66,13 @@ struct OwnershipTests {
         #expect(FileManager.default.fileExists(atPath: try await restored.fileURL(for: owned).path))
         let fresh = try await restored.enqueue(link: alias)
         #expect(fresh.disposition == .created && fresh.id != duplicate.id)
-        guard case .completed = try await waitFor(restored, id: fresh.id) else { Issue.record("Fresh download failed"); return }
+        guard case .completed(let freshFiles) = try await waitFor(restored, id: fresh.id) else { Issue.record("Fresh download failed"); return }
+        let downloads = await h.transport.counts().downloads
         let again = try await restored.enqueue(link: alias)
-        #expect(again.id == fresh.id && again.disposition == .alreadyCompleted)
+        #expect(again.id == fresh.id && again.disposition == .recheckQueued)
+        // Every part still has the same trusted content version: the re-check reuses them without downloading.
+        #expect(try await waitFor(restored, id: fresh.id) == .completed(files: freshFiles))
+        #expect(await h.transport.counts().downloads == downloads)
         let deleted = try await restored.deleteFiles(for: duplicate.id)
         #expect(deleted.fullyDeleted && deleted.deleted == [owned])
         #expect(try await restored.history().map(\.id) == [fresh.id])

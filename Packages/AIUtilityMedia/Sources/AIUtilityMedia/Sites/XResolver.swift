@@ -139,7 +139,15 @@ actor XResolver: MediaResolver {
             throw .invalidSelection
         }
         return try MediaTransferPlan(itemID: item.id, variant: variant, effectiveOptions: options.effective(source: .x),
-                                     components: [try MediaComponent(id: "file", url: url)])
+                                     components: [try MediaComponent(id: "file", url: url, contentVersion: Self.photoVersion(url))])
+    }
+
+    /// Trusted content version of a photo (2026-12-09): X names each uploaded photo once (`/media/NAME`) and a
+    /// changed picture is a new upload with a new name, so the name identifies the bytes. Videos have none (nil).
+    static func photoVersion(_ url: URL) -> String? {
+        let parts = url.path.split(separator: "/")
+        guard url.host == "pbs.twimg.com", parts.count == 2, parts[0] == "media", !parts[1].isEmpty else { return nil }
+        return "x-media:" + parts[1]
     }
 
     /// `https://pbs.twimg.com/media/NAME.jpg` → `https://pbs.twimg.com/media/NAME?format=jpg&name=orig`.

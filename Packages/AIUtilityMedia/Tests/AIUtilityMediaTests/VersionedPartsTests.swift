@@ -3,12 +3,14 @@ import Testing
 @testable import AIUtilityMedia
 
 /// Pixiv-like work: one item per page, one file each. Pages can be reordered, replaced, added or removed between
-/// resolutions while item IDs ("work-p0", ...) and the variant stay the same.
+/// resolutions while item IDs ("work-p0", ...) and the variant stay the same. A page is "path" or "path#version": the
+/// part after `#` is the trusted content version (default: the path itself); `trusted: false` states none.
 final class PagedResolver: MediaResolver, @unchecked Sendable {
     let source: MediaSource = .x
     private let lock = NSLock()
     private var pages: [String]
-    init(_ pages: [String]) { self.pages = pages }
+    private let trusted: Bool
+    init(_ pages: [String], trusted: Bool = true) { self.pages = pages; self.trusted = trusted }
     func setPages(_ value: [String]) { lock.withLock { pages = value } }
     func canResolve(_ url: URL) -> Bool { URLSafety.source(url) == source }
     func resolve(_ url: URL) async throws(MediaError) -> [MediaItem] {
@@ -25,7 +27,9 @@ final class PagedResolver: MediaResolver, @unchecked Sendable {
               let index = Int(item.id.value.dropFirst("work-p".count)) else { throw .invalidSelection }
         let path: String? = lock.withLock { index < pages.count ? pages[index] : nil }
         guard let path else { throw .invalidSelection }
-        let component = try MediaComponent(id: "file", url: URL(string: "https://media.example.org" + path)!)
+        let fields = path.split(separator: "#", maxSplits: 1).map(String.init)
+        let component = try MediaComponent(id: "file", url: URL(string: "https://media.example.org" + fields[0])!,
+                                           contentVersion: trusted ? (fields.count > 1 ? fields[1] : fields[0]) : nil)
         return try MediaTransferPlan(itemID: item.id, variant: variant, effectiveOptions: options.effective(source: source),
                                      components: [component])
     }

@@ -127,7 +127,8 @@ actor PixivResolver: MediaResolver {
             throw .invalidSelection
         }
         let component = try MediaComponent(id: variant.kind == .ugoira ? "archive" : "file", url: url,
-                                           context: RequestContext(referer: Self.referer))
+                                           context: RequestContext(referer: Self.referer),
+                                           contentVersion: Self.contentVersion(url))
         if variant.kind == .ugoira {
             return try MediaTransferPlan(itemID: item.id, variant: variant,
                                          effectiveOptions: options.effective(source: .pixiv, ugoira: true), components: [component],
@@ -139,6 +140,17 @@ actor PixivResolver: MediaResolver {
     }
 
     static func isImageHost(_ host: String) -> Bool { host == "i.pximg.net" }
+    /// Trusted content version of an original image or Ugoira archive (2026-12-09): pximg paths carry the time the
+    /// work was last changed (`/img/YYYY/MM/DD/hh/mm/ss/<file>`), and replacing a page changes it. Any other shape: nil.
+    static func contentVersion(_ url: URL) -> String? {
+        let parts = url.path.split(separator: "/").map(String.init)
+        guard url.host == "i.pximg.net", let img = parts.firstIndex(of: "img"), img >= 1, parts.count == img + 8 else { return nil }
+        let stamp = parts[(img + 1)...(img + 6)], lengths = [4, 2, 2, 2, 2, 2]
+        guard zip(stamp, lengths).allSatisfy({ part, length in part.count == length && part.allSatisfy(\.isASCII) && part.allSatisfy(\.isNumber) }),
+              let file = parts.last, !file.isEmpty else { return nil }
+        return "pixiv:" + parts[img...].joined(separator: "/")
+    }
+
     static func positive(_ value: Int) -> Int? { value > 0 && value <= 100_000 ? value : nil }
     static func title(_ text: String?, id: String) -> String {
         let cleaned = SiteJSON.displayTitle(text)

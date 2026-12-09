@@ -286,3 +286,33 @@ private actor DuplicatingTransport: HTTPTransport {
     #expect(editor.hasUnsavedChanges(.discordScreenshot))
     #expect(!editor.isWriting)
 }
+
+// Review 2026-12-09 (follow-up on 043294a): a saved key that cannot be read now is not skipped.
+@Test func unreadableKeyOfAnotherProviderStopsSavingAndSendingUntilReadable() async throws {
+    let credentials = TestCredentialStore()
+    try credentials.replace(provider: .openAI, configuration: ProviderConfiguration(key: APIKey("plain-current-test-key"),
+        models: [.videoSubtitle: "selected"]))
+    try credentials.replace(provider: .deepSeek, configuration: ProviderConfiguration(key: APIKey("plain-other-test-key"),
+        models: [.videoSubtitle: "other"]))
+    let transport = ScriptedTransport([.echoInput])
+    let service = gateway(.openAI, transport)
+    let store = TestLocalStore()
+    let engine = TranslationEngine(configurations: ConfigurationCoordinator(store: credentials, gateway: service),
+                                   gateway: service, preferences: TranslationPreferences(store: store))
+    try await engine.savePrompt("kept prompt", for: .videoSubtitle)
+    let bytes = try store.read(.translationPreferences)
+    credentials.failReads([.deepSeek])
+    // The draft could hold the key that cannot be read: it is neither saved nor sent.
+    await #expect(throws: AIUtilityError.storageFailure) { try await engine.savePrompt("new prompt", for: .videoSubtitle) }
+    #expect(try store.read(.translationPreferences) == bytes)
+    await #expect(throws: AIUtilityError.storageFailure) {
+        _ = try await engine.translate("Hello", provider: .openAI, feature: .videoSubtitle)
+    }
+    #expect(await transport.requests.isEmpty)
+    // A provider with nothing saved is still skipped as before; once the key can be read again everything works.
+    credentials.failReads([])
+    try await engine.savePrompt("new prompt", for: .videoSubtitle)
+    #expect(try await TranslationPreferences(store: store).prompt(for: .videoSubtitle) == "new prompt")
+    #expect(try await engine.translate("Hello", provider: .openAI, feature: .videoSubtitle) == "Hello")
+    #expect(await transport.requests.count == 1)
+}

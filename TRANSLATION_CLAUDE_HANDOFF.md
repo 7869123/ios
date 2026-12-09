@@ -217,6 +217,7 @@ bash scripts/ci_app.sh
 - 保存提示词：设置页改为调用新增的 `TranslationEngine.savePrompt(_:for:)`，它把所有已保存 Key 带进检查；`TranslationPreferences.savePrompt(_:for:rejecting:)` 新增带默认值的参数，命中时在读写文件之前抛 `.privacyViolation`，原提示词逐字节不变。新增 `TranslationPrompts.containsSensitiveContent(_:)`，设置页读到旧的可疑提示词时显示警告。
 - 发送前：提示词也走同一套检测，命中处替换为 `<redacted>`，以前存下的可疑提示词也会被清理。正文脱敏的保护范围从「当前 Key」扩大到所有已保存 Key 和上面的格式规则。
 - 占位符：`RedactedText` 每一次出现分配独立占位符（新增 `init(_:keys:policy:)`，旧 `init(_:key:policy:)` 保留）；恢复时每个占位符必须恰好出现一次，丢失、重复、改写或编造都按 `.privacyViolation` 拒绝整次结果。
+- 读不到的 Key（2026-12-09，复核 `043294a` 跟进）：`savePrompt` 和每次翻译读取各供应商已保存的 Key 时，只有「没有保存」的供应商才跳过；已保存但当前读不出（如 Keychain 暂不可用）时抛 `.storageFailure`，提示词不落盘、请求不发出，原设置不变。读取期间任一供应商的 Key 发生变化会重读（最多 3 次，仍在变化抛 `.configurationBusy`）；发送前再核对一次，其他供应商的 Key 在此期间变化也抛 `.configurationBusy`。设置页对这两种错误分别提示「稍后再试」「请再保存一次」。测试 `unreadableKeyOfAnotherProviderStopsSavingAndSendingUntilReadable`。
 - 已知取舍：git SHA、SHA-256、不带横线的 32 位 UUID、长 base64 这类串和无前缀的 hex Key 区分不开，正文里会被替换成占位符再恢复，提示词里会被拒绝保存；占位符越多，模型改坏占位符导致整次失败的可能越大，需用真实请求观察。每次翻译会读取各供应商已保存的 Key，字幕高频翻译时的延迟需真机测量。
 - 设置页提示词编辑：新增公开的 `TranslationPromptEditor`，每个功能各存一份草稿，读取 / 保存 / 恢复带凭证，只有该功能最新一次操作的结果写回；保存或恢复进行中锁定功能选择器和编辑框；另一个功能有未保存修改时会提示。
 - 测试：`PromptPrivacyTests`（11 项）。原有隐私测试未删除或放宽。

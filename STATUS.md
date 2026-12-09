@@ -1,5 +1,17 @@
 # AIUtility 开发状态
 
+## 最新（Claude，2026-12-09）：复核 `043294a` 的三条跟进，尚未编译
+
+所有者转来对修复分支 `043294a` 的三条跟进意见，已在本分支修改，本机无 Swift 编译器，尚未经 CI 编译：
+
+| 项 | 改动 | 说明见 |
+|---|---|---|
+| 下载恢复：回滚失败保留记录 | `restore()` 只把已删除、已不存在、已被替换的文件移出 journal，其余失败保留并持久化，不阻断启动；下次启动、`retry`、`deleteFiles` 再试，`retry` 在有残留时抛 `cleanupFailed`；`clearHistory` 不删有残留的行；新增 `DownloadSnapshot.pendingRollback`，App 行上提示 | MEDIA_INTERFACES.md「可信版本与重新核对」 |
+| 多图重试：没有可信版本不沿用 | `MediaComponent.contentVersion`（Pixiv 原图地址里的更新时间、X 图片名）；分项版本缺可信版本即为 nil、重新下载；解析后去重要求原任务各分项可信版本一致；入队遇到已完成任务改为 `recheckQueued`（取代 `alreadyCompleted`），同一行重新解析核对 | 同上 |
+| 提示词保护：区分未配置和读取失败 | `savedKeys()` 只跳过未配置的供应商，已保存但读不出抛 `storageFailure`，提示词不落盘、请求不发出；读取期间 Key 变化会重读，发送前再核对 | TRANSLATION_CLAUDE_HANDOFF.md |
+
+新增测试：`TrustedVersionTests`（Media，9 项）、`unreadableKeyOfAnotherProviderStopsSavingAndSendingUntilReadable`（Core）。改了预期的两项 Media 测试见 MEDIA_INTERFACES.md。真机清单改 9.41、9.46、9.57、9.59，新增 9.79～9.81，共 540 项。Pixiv / X 可信版本依据站点地址规则，未经实站验证。
+
 ## 最新（Claude，2026-12-09）：Astra 整仓复核（main `4b04a11`）第一、二批修正，尚未编译
 
 所有者转来 Astra 对 main `4b04a11` 的整仓只读复核，选择第一批（6 项 P1）和第二批（数据完整性 P2）一起修；信通院明文 HTTP 备用服务器选方案 b（保留，但只连公网 IP 节点）。每组先由实现代理修改，再由独立代理复核编译与行为（复核中补的修正已并入），本机没有 Swift，**全部尚未经过 CI 编译和测试**，真机均未验证。按所有者要求本轮不跑 CI、不合并 main。

@@ -147,7 +147,10 @@ extension TranslationFeature {
         case .privacyViolation?:
             "未保存：提示词里疑似包含 API Key、令牌、密码或邮箱等敏感信息，请删除后再保存。原来的提示词没有改变。"
         case .storageFailure?:
-            "保存失败：无法写入本机设置文件，原来的提示词没有改变。"
+            // Also when a saved API Key cannot be read now: the prompt cannot be checked against it (2026-12-09).
+            "保存失败：暂时读不到已保存的 API Key，或无法写入本机设置文件。原来的提示词没有改变，请稍后再试。"
+        case .configurationBusy?:
+            "保存失败：保存期间 API Key 有变动。原来的提示词没有改变，请再保存一次。"
         default:
             "保存失败：提示词不能为空，且不能超过 4096 字节。"
         }

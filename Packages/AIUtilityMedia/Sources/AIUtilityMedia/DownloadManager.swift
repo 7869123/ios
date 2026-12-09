@@ -57,6 +57,17 @@ public actor DownloadManager {
         let restored = try Self.restore(environment)
         env = environment; manifest = restored.manifest; conflicts = restored.conflicts
     }
+    /// Removes published-but-uncommitted files and returns the ones still waiting (nil when none). Only a file that was
+    /// removed, is gone, or is no longer the published one (replaced: nothing of this task is left to remove) leaves the
+    /// journal; any other failure (unreadable attributes, permission, I/O) keeps it, so it is never lost from recovery.
+    private static func rollBack(_ journal: [DownloadedFile], env: MediaEnvironment) -> [DownloadedFile]? {
+        let pending = journal.filter { file in
+            do { _ = try env.files.remove(file); return false }
+            catch let error as MediaError where error == .integrityMismatch || error == .outputMissing { return false }
+            catch { return true }
+        }
+        return pending.isEmpty ? nil : pending
+    }
     private static func storageError(_ error: any Error) -> MediaError {
         if error is CancellationError { return .cancelled }
         return error as? MediaError ?? .storageUnavailable
@@ -72,9 +83,9 @@ public actor DownloadManager {
             let key = value.tasks[i].id.rawValue.uuidString
             if let journal = value.tasks[i].journal, !conflicts.contains(key) {
                 // A published-but-uncommitted directory is rolled back, never promoted without final metadata. A file
-                // that cannot be confirmed as the one published (replaced, unreadable) is left on disk untouched.
-                for file in journal { _ = try? env.files.remove(file) }
-                value.tasks[i].journal = nil
+                // that is not the one published (replaced) is left on disk untouched. Files that could not be removed
+                // for now stay in the journal: the next launch and `retry` try again (2026-12-09).
+                value.tasks[i].journal = rollBack(journal, env: env)
             }
             if !value.tasks[i].state.terminal {
                 // Runtime links are never persisted, so no restored row (running or still pending) can run
@@ -149,11 +160,7 @@ public actor DownloadManager {
             // Content-specific Pixiv normalization waits until resolve distinguishes originals/Ugoira.
             let effective = options.effective(source: source, ugoira: source == .pixiv)
             let alias = StableDigest.hex(try URLSafety.canonical(link) + Self.selectionKey(selection) + Self.optionKey(effective))
-            if let receipt = receipt(alias: alias) {
-                if receipt.disposition != .alreadyCompleted { inputs[receipt.id] = .link(link, selection) }
-                schedule()
-                return receipt
-            }
+            if let receipt = receipt(alias: alias) { return try admit(receipt, input: .link(link, selection)) }
             return try append(alias: alias, source: source, selection: selection, options: options, input: .link(link, selection))
         } catch { throw MediaError.safe(error) }
     }
@@ -165,10 +172,7 @@ public actor DownloadManager {
         let selection = MediaSelection.variant(itemID: item.id, variantID: variant.id)
         let effective = options.effective(source: item.id.source, ugoira: variant.kind == .ugoira)
         let alias = StableDigest.hex(Self.selectionKey(selection) + Self.optionKey(effective))
-        if let receipt = receipt(alias: alias) {
-            if receipt.disposition != .alreadyCompleted { inputs[receipt.id] = .selected(item, variant) }
-            schedule(); return receipt
-        }
+        if let receipt = receipt(alias: alias) { return try admit(receipt, input: .selected(item, variant)) }
         return try append(alias: alias, source: item.id.source, selection: selection, options: options, input: .selected(item, variant))
     }
     private func append(alias: String, source: MediaSource, selection: MediaSelection,
@@ -192,6 +196,18 @@ public actor DownloadManager {
         broadcast(); schedule()
         return EnqueueReceipt(id: id, disposition: .created)
     }
+    /// A completed result is never handed back unchecked: its task is resolved again (`recheckQueued`), and only parts
+    /// with an unchanged trusted content version are reused (2026-12-09).
+    private func admit(_ receipt: EnqueueReceipt, input: RuntimeInput) throws(MediaError) -> EnqueueReceipt {
+        inputs[receipt.id] = input
+        if receipt.disposition == .recheckQueued {
+            guard blockingError == nil, let index = manifest.tasks.firstIndex(where: { $0.id == receipt.id }) else { throw .invalidState }
+            try requeue(index)
+        } else {
+            schedule()
+        }
+        return receipt
+    }
     private func receipt(alias: String) -> EnqueueReceipt? {
         // Rows that cannot be continued are skipped: partly deleted ones, rows with conflicting ownership records, and
         // duplicate rows whose original is gone (kept only because they still own files of their own).
@@ -199,11 +215,11 @@ public actor DownloadManager {
             let disposition: EnqueueReceipt.Disposition
             switch row.state {
             case .deletionIncomplete: continue
-            case .completed(let files): disposition = files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired
+            case .completed(let files): disposition = files.allSatisfy { (try? env.files.locate($0)) != nil } ? .recheckQueued : .retryRequired
             case .duplicate(let existing):
                 if let original = manifest.tasks.first(where: { $0.id == existing }), !conflicts.contains(existing.rawValue.uuidString),
                    case .completed(let files) = original.state {
-                    return EnqueueReceipt(id: existing, disposition: files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired)
+                    return EnqueueReceipt(id: existing, disposition: files.allSatisfy { (try? env.files.locate($0)) != nil } ? .recheckQueued : .retryRequired)
                 }
                 continue // The referenced history/output was removed; an orphan dedup alias is not reused.
             case .failed, .cancelled, .interrupted: disposition = .retryRequired
@@ -238,6 +254,18 @@ public actor DownloadManager {
         case .completed(let files):
             guard files.contains(where: { (try? env.files.locate($0)) == nil }) else { throw .invalidState }
         default: throw .invalidState
+        }
+        try requeue(index)
+    }
+    /// Queues a terminal task again (retry, or a re-entered link of a completed task). Its earlier files stay owned.
+    private func requeue(_ index: Int) throws(MediaError) {
+        let id = manifest.tasks[index].id
+        if let journal = manifest.tasks[index].journal {
+            // Files of an interrupted save that a launch could not remove: clean them first (the next attempt writes
+            // its own journal). While any is left the record stays and the retry is refused.
+            var cleaned = manifest; cleaned.tasks[index].journal = Self.rollBack(journal, env: env)
+            if cleaned.tasks[index].journal != journal { try commit(cleaned); broadcast() }
+            guard manifest.tasks[index].journal == nil else { throw .cleanupFailed }
         }
         guard inputs[id] != nil else { throw .notConfigured } // Re-enter sensitive links after restart.
         var next = manifest; next.nextOrdinal += 1
@@ -306,7 +334,8 @@ public actor DownloadManager {
         var next = manifest
         let owners = next.ownership // Not read through `next` inside the closure: overlapping access.
         next.tasks.removeAll { task in
-            task.state.terminal && !(keepingFiles && owners[task.id.rawValue.uuidString] != nil)
+            // A row whose interrupted save still has files to remove (journal) stays: it is their only record.
+            task.state.terminal && task.journal == nil && !(keepingFiles && owners[task.id.rawValue.uuidString] != nil)
         }
         try commit(next)
         let ids = Set(next.tasks.map(\.id)); inputs = inputs.filter { ids.contains($0.key) }
@@ -337,8 +366,13 @@ public actor DownloadManager {
         if remaining.isEmpty { next.ownership.removeValue(forKey: key) }
         else { next.ownership[key] = Ownership(files: remaining, deleting: false) }
         if let index = next.tasks.firstIndex(where: { $0.id == id }) {
-            if remaining.isEmpty { next.tasks.remove(at: index) }
-            else {
+            // Files of an interrupted save (journal) go too; any left keep the row as their record.
+            if let journal = next.tasks[index].journal { next.tasks[index].journal = Self.rollBack(journal, env: env) }
+            if remaining.isEmpty && next.tasks[index].journal == nil { next.tasks.remove(at: index) }
+            else if remaining.isEmpty {
+                next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
+                next.tasks[index].legacyFiles = nil
+            } else {
                 next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
                 next.tasks[index].legacyFiles = nil
                 next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining)
@@ -492,7 +526,7 @@ public actor DownloadManager {
         // intact; everything else is downloaded (again). A part saved before versions were recorded cannot be matched
         // and is downloaded again. Files of dropped parts stay owned and are listed as the task's retained files.
         var versions: [String: String] = [:]
-        for unit in units { versions[unit.key] = unit.version }
+        for unit in units { if let version = unit.version { versions[unit.key] = version } }
         let kept = (manifest.tasks[index].parts ?? []).filter { part in
             guard let version = part.version, versions[part.key] == version else { return false }
             return part.files.allSatisfy { (try? env.files.locate($0)) != nil }
@@ -508,8 +542,14 @@ public actor DownloadManager {
         if kept.isEmpty, !ownsFiles, let other = manifest.tasks.first(where: { task in
             // A task with conflicting ownership records is not offered as the original (its files cannot be managed).
             guard task.id != id, task.identity == identity, !conflicts.contains(task.id.rawValue.uuidString) else { return false }
-            if case .completed(let files) = task.state { return files.allSatisfy { (try? env.files.locate($0)) != nil } }
-            return false
+            guard case .completed(let files) = task.state, files.allSatisfy({ (try? env.files.locate($0)) != nil }) else { return false }
+            // Same selection is not the same content: the original must hold every part of this resolution with the
+            // same trusted content version (2026-12-09); otherwise this task downloads its own copy.
+            let parts = task.parts ?? []
+            return units.allSatisfy { unit in
+                guard let version = unit.version else { return false }
+                return parts.contains { $0.key == unit.key && $0.version == version }
+            }
         }) {
             try setState(id, attempt, .duplicate(existing: other.id)); release(id); return
         }
@@ -624,8 +664,8 @@ public actor DownloadManager {
     /// (Ugoira) is a single part, because the GIF needs all of its frame archives.
     private struct TransferUnit {
         let key: String
-        /// See `StoredPart.version`.
-        let version: String
+        /// See `StoredPart.version`; nil when a component has no trusted content version (never reused).
+        let version: String?
         let plan: MediaTransferPlan
         let components: [MediaComponent]
     }
@@ -649,21 +689,22 @@ public actor DownloadManager {
         }
         return units
     }
-    /// Digest of the resource a part is downloaded from: the request addresses (canonical, without fragment), the
-    /// variant's format and the dimensions/size the site stated, and for Ugoira the frame list. Sites put the media ID
-    /// or upload time into these addresses (Pixiv original paths, X media names), so a reordered, replaced or updated
-    /// page gives another version. Addresses with changing signatures never match: such parts are downloaded again,
-    /// which is the safe side. Stored as a digest only; no address is written to the manifest.
-    private static func resourceVersion(_ plan: MediaTransferPlan, components: [MediaComponent]) -> String {
+    /// Digest of the resource a part is downloaded from: each component's trusted content version plus its request
+    /// address (canonical, without fragment), the variant's format and the dimensions/size the site stated, and for
+    /// Ugoira the frame list. nil when any component has no trusted content version: the same address, dimensions and
+    /// stated size do not prove the bytes are unchanged (review 2026-12-09), so such a part is always downloaded
+    /// again. Stored as a digest only; no address or version is written to the manifest in clear.
+    private static func resourceVersion(_ plan: MediaTransferPlan, components: [MediaComponent]) -> String? {
+        guard !components.isEmpty, components.allSatisfy({ $0.contentVersion != nil }) else { return nil }
         let variant = plan.variant
         let width: String = variant.width.map { String($0) } ?? "-"
         let height: String = variant.height.map { String($0) } ?? "-"
         let size: String = variant.estimatedBytes.map { String($0) } ?? "-"
-        var fields: [String] = ["v1", variant.id, variant.kind.rawValue, variant.fileExtension, width + "x" + height, size]
+        var fields: [String] = ["v2", variant.id, variant.kind.rawValue, variant.fileExtension, width + "x" + height, size]
         for component in components {
             let url = component.requestURL()
             let address: String = (try? URLSafety.canonical(url)) ?? url.absoluteString
-            fields.append(component.id + "=" + address)
+            fields.append(component.id + "=" + address + "#" + (component.contentVersion ?? ""))
         }
         if case .ugoiraToGIF(let keepArchive) = plan.assembly {
             fields.append(keepArchive ? "gif+archive" : "gif")

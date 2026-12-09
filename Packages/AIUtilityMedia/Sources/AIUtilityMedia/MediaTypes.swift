@@ -172,13 +172,18 @@ public struct MediaComponent: Sendable, CustomStringConvertible, CustomDebugStri
     public let id: String
     private let url: URL
     private let context: RequestContext
-    public init(id: String, url: URL) throws(MediaError) {
-        try self.init(id: id, url: url, context: .none)
+    /// Identifier the site guarantees to change whenever the bytes behind this component change (2026-12-09), set
+    /// only by resolvers that know such an identifier. A saved part is reused, and a task deduplicated, only when every
+    /// component has one and it is unchanged; the request address, dimensions and stated size alone never prove that.
+    public let contentVersion: String?
+    public init(id: String, url: URL, contentVersion: String? = nil) throws(MediaError) {
+        try self.init(id: id, url: url, context: .none, contentVersion: contentVersion)
     }
-    init(id: String, url: URL, context: RequestContext) throws(MediaError) {
+    init(id: String, url: URL, context: RequestContext, contentVersion: String? = nil) throws(MediaError) {
         try URLSafety.validate(url)
         guard !id.isEmpty, id.count <= 128 else { throw .invalidInput }
-        self.id = id; self.url = url; self.context = context
+        if let contentVersion { guard !contentVersion.isEmpty, contentVersion.count <= 256 else { throw .invalidInput } }
+        self.id = id; self.url = url; self.context = context; self.contentVersion = contentVersion
     }
     func requestURL() -> URL { url }
     func requestContext() -> RequestContext { context }
@@ -283,6 +288,10 @@ public struct DownloadSnapshot: Codable, Sendable, Equatable, Identifiable {
     /// missing on disk. Exportable through `fileURL(for:)`, and `deleteFiles(for:)` removes them with the rest of the
     /// task's files. nil when the task owns nothing else.
     public let retainedFiles: [DownloadedFile]?
+    /// Files an interrupted save had already published that recovery could not remove yet (2026-12-09). The record
+    /// keeps them; the next launch, `retry(_:)` and `deleteFiles(for:)` try again, and `retry` is refused with
+    /// `cleanupFailed` while any is left. 0 for running tasks and when nothing is waiting.
+    public let pendingRollback: Int
 }
 public struct DownloadQueueSnapshot: Sendable, Equatable {
     public let revision: UInt64
@@ -316,7 +325,10 @@ public struct DownloadRecord: Codable, Sendable, Equatable, Identifiable {
     public let retainedFiles: [DownloadedFile]?
 }
 public struct EnqueueReceipt: Sendable, Equatable {
-    public enum Disposition: Sendable, Equatable { case created, alreadyQueued, alreadyCompleted, retryRequired }
+    /// `recheckQueued` (2026-12-09, replaces `alreadyCompleted`): the link matches a completed task whose files are
+    /// intact. That task is queued again and resolved anew: parts whose trusted content version (`MediaComponent`) is
+    /// unchanged are reused without downloading, everything else is downloaded again and earlier files stay owned.
+    public enum Disposition: Sendable, Equatable { case created, alreadyQueued, recheckQueued, retryRequired }
     public let id: DownloadID
     public let disposition: Disposition
 }

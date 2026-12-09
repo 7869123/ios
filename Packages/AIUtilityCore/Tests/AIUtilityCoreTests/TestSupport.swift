@@ -71,9 +71,14 @@ final class TestCredentialStore: CredentialStore, @unchecked Sendable {
     private let lock = NSLock()
     private var records: [ProviderID: ProviderConfiguration] = [:]
     private var failing = false
+    private var unreadable: Set<ProviderID> = []
     func failWrites() { lock.lock(); defer { lock.unlock() }; failing = true }
+    /// Saved records of these providers exist but cannot be read for now (a locked Keychain, for example).
+    func failReads(_ providers: Set<ProviderID>) { lock.lock(); defer { lock.unlock() }; unreadable = providers }
     func load(provider: ProviderID) throws -> ProviderConfiguration? {
-        lock.lock(); defer { lock.unlock() }; return records[provider]
+        lock.lock(); defer { lock.unlock() }
+        if unreadable.contains(provider) { throw AIUtilityError.storageFailure }
+        return records[provider]
     }
     func replace(provider: ProviderID, configuration: ProviderConfiguration) throws {
         lock.lock(); defer { lock.unlock() }

@@ -226,22 +226,49 @@ public struct TranslationEngine: Sendable {
 
     /// Settings entry point for a custom prompt. Refuses (`privacyViolation`) a prompt containing any saved provider
     /// key, a credential-shaped string or an email, so it never reaches the ordinary preferences file; the previously
-    /// saved prompt stays. Throws `notConfigured` when the engine has no preferences store.
+    /// saved prompt stays. Throws `notConfigured` when the engine has no preferences store, `storageFailure` when a
+    /// saved key cannot be read right now and `configurationBusy` when keys keep changing while they are read; in both
+    /// cases nothing is saved (2026-12-09).
     public func savePrompt(_ prompt: String, for feature: TranslationFeature) async throws {
         guard let preferences else { throw AIUtilityError.notConfigured }
-        let keys = await savedKeys()
-        try await preferences.savePrompt(prompt, for: feature, rejecting: keys)
+        let saved = try await stableSavedKeys()
+        try await preferences.savePrompt(prompt, for: feature, rejecting: saved.keys)
     }
 
-    /// Keys saved for every provider; a provider without a key (or an unreadable record) is skipped.
-    private func savedKeys() async -> [APIKey] {
-        var keys: [APIKey] = []
+    /// Keys saved for every provider and the binding revision each was read at. Only a provider with nothing saved
+    /// (`notConfigured`) is skipped; a saved key that cannot be read now fails the call with `storageFailure`, since
+    /// a prompt or text cannot be checked against a key that is not known (review 2026-12-09).
+    private func savedKeys() async throws -> (keys: [APIKey], revisions: [ProviderID: UInt64]) {
+        var keys: [APIKey] = [], revisions: [ProviderID: UInt64] = [:]
         for provider in ProviderID.allCases {
-            if let configuration = try? await configurations.savedConfiguration(provider: provider) {
-                keys.append(configuration.key)
+            do {
+                let (configuration, revision) = try await configurations.savedSnapshot(provider: provider)
+                keys.append(configuration.key); revisions[provider] = revision
+            } catch AIUtilityError.notConfigured {
+                revisions[provider] = await configurations.bindingRevision(provider: provider)
+            } catch {
+                throw AIUtilityError.storageFailure
             }
         }
-        return keys
+        return (keys, revisions)
+    }
+
+    /// `savedKeys()` read so that no provider's key changed while they were read (each read is an await). Tries a few
+    /// times; keys that keep changing give `configurationBusy`.
+    private func stableSavedKeys() async throws -> (keys: [APIKey], revisions: [ProviderID: UInt64]) {
+        for _ in 0..<3 {
+            guard !Task.isCancelled else { throw AIUtilityError.cancelled }
+            let saved = try await savedKeys()
+            if await keysUnchanged(since: saved.revisions) { return saved }
+        }
+        throw AIUtilityError.configurationBusy
+    }
+
+    private func keysUnchanged(since revisions: [ProviderID: UInt64]) async -> Bool {
+        for (provider, revision) in revisions {
+            if await configurations.bindingRevision(provider: provider) != revision { return false }
+        }
+        return true
     }
 
     private func validateText(_ text: String) throws {
@@ -254,8 +281,11 @@ public struct TranslationEngine: Sendable {
                          feature: TranslationFeature, maxOutputTokens: Int?, timeout: TimeInterval) async throws -> String {
         let (config, revision) = try await configurations.snapshot(provider: provider, feature: feature)
         guard let model = config.models[feature] else { throw AIUtilityError.notConfigured }
-        // The current key and every other saved provider key are protected, in the text and in the prompt.
-        var keys = await savedKeys()
+        // The current key and every other saved provider key are protected, in the text and in the prompt. A saved
+        // key that cannot be read now stops the request (`storageFailure`) instead of sending unchecked text.
+        let saved = try await stableSavedKeys()
+        guard saved.revisions[provider] == revision else { throw AIUtilityError.cancelled }
+        var keys = saved.keys
         keys.insert(config.key, at: 0)
         let redacted = RedactedText(text, keys: keys, policy: privacy)
         let prompt = try await preferences?.prompt(for: feature) ?? TranslationPrompts.defaults(for: feature)
@@ -270,6 +300,8 @@ public struct TranslationEngine: Sendable {
         let result: GenerationResult
         do {
             guard await configurations.bindingRevision(provider: provider) == revision else { throw AIUtilityError.cancelled }
+            // Another provider's key changed after the check: the prompt and text were checked against older keys.
+            guard await keysUnchanged(since: saved.revisions) else { throw AIUtilityError.configurationBusy }
             result = try await withThrowingTaskGroup(of: GenerationResult.self) { group in
                 group.addTask { try await gateway.generate(provider: provider, key: config.key, request: request, timeout: timeout) }
                 group.addTask {

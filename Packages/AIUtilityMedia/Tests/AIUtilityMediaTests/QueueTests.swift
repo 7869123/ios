@@ -110,9 +110,12 @@ struct QueueTests {
         let pending = try await manager.enqueue(link: mediaURL, options: irrelevant)
         #expect(pending.id == first.id && pending.disposition == .alreadyQueued)
         await gate.release(); _ = try await waitFor(manager, id: first.id)
+        // A completed direct link has no trusted content version: entering it again re-checks the same task, which
+        // downloads it again instead of handing back a result that may be stale (review 2026-12-09).
         let completed = try await manager.enqueue(link: mediaURL)
-        #expect(completed.id == first.id && completed.disposition == .alreadyCompleted)
-        #expect(await h.transport.counts().downloads == 1)
+        #expect(completed.id == first.id && completed.disposition == .recheckQueued)
+        guard case .completed = try await waitFor(manager, id: first.id) else { Issue.record("Re-check failed"); return }
+        #expect(await h.transport.counts().downloads == 2)
         try await manager.shutdown()
     }
     @Test func twoSubscribersReceiveIndependentCompleteSnapshots() async throws {

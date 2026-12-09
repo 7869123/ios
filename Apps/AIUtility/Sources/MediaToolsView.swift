@@ -254,6 +254,11 @@ struct MediaTool: Identifiable {
                 }
                 .font(.caption)
             }
+            if task.pendingRollback > 0 {
+                // An interrupted save left files that could not be removed yet; the record keeps them until cleaned.
+                Text("有 \(task.pendingRollback) 个中断保存留下的文件暂时没能清理，下次启动或点「重试」时会再清理一次")
+                    .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+            }
             Divider()
         }
     }

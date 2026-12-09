@@ -154,7 +154,11 @@ struct FixtureResolver: MediaResolver {
         guard let variant = item.variants.first(where: { $0.id == variantID }) else { throw .invalidSelection }
         let frames = try ugoira ? [UgoiraFrame(file: "000000.jpg", delayMilliseconds: 100)] : []
         var components: [MediaComponent] = []
-        for index in 0..<count { components.append(try MediaComponent(id: String(index), url: URL(string: "https://media.example.org/\(index).png")!)) }
+        for index in 0..<count {
+            // Fixture content never changes, so each component states a trusted content version (reusable parts).
+            components.append(try MediaComponent(id: String(index), url: URL(string: "https://media.example.org/\(index).png")!,
+                                                 contentVersion: "fixture-\(index)"))
+        }
         return try MediaTransferPlan(itemID: item.id, variant: variant,
             effectiveOptions: options.effective(source: source, ugoira: ugoira), components: components,
             assembly: ugoira ? .ugoiraToGIF(keepOriginalArchive: options.pixiv.keepUgoiraArchive) : .passthrough,

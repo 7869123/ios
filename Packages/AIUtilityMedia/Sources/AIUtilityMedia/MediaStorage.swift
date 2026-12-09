@@ -40,7 +40,8 @@ struct StoredTask: Codable, Sendable {
     func snapshot(revision: UInt64, title: String?, owner: Ownership?) -> DownloadSnapshot {
         DownloadSnapshot(id: id, source: source, title: title ?? DownloadSnapshot.genericTitle, state: state, attemptID: attemptID,
                          revision: revision, createdAt: createdAt, updatedAt: updatedAt, effectiveOptions: effectiveOptions,
-                         parts: partSummary, retainedFiles: retainedFiles(owner))
+                         parts: partSummary, retainedFiles: retainedFiles(owner),
+                         pendingRollback: state.terminal ? (journal?.count ?? 0) : 0)
     }
     func record(owner: Ownership?) -> DownloadRecord {
         DownloadRecord(id: id, source: source, state: state, attemptID: attemptID, effectiveOptions: effectiveOptions,
