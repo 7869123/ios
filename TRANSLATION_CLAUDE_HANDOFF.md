@@ -127,12 +127,19 @@ let events = try await services.deepSeekBalance.lowBalanceEvents()
 try await services.deepSeekBalance.setThreshold(Decimal(5), for: .CNY)
 let state = try await services.deepSeekBalance.refresh() // 手动刷新
 let foreground = try await services.deepSeekBalance.checkWhileActive() // 默认至少间隔 300 秒
+let snapshot = await services.deepSeekBalance.snapshot() // 2026-12-09 起为 async
+let alerts = await services.deepSeekBalance.pendingLowBalanceAlerts() // 持久的待展示提醒
+try await services.deepSeekBalance.dismissLowBalanceAlert(alerts[0])
 ```
 
 - [官方 GET /user/balance](https://api-docs.deepseek.com/api/get-user-balance/)，复用唯一 DeepSeek Key，不调用模型验证、不自动充值。
 - Decimal 金额、币种、isAvailable、更新时间、状态分别返回。失败抛安全错误，可再读 snapshot：保留最近成功余额和原更新时间，但 status 为 failed；nil 或 failed 不是零。
 - 阈值按 CNY/USD 分开，不做汇率转换。持续低余额只发一次事件，升过阈值后重新进入低余额才再提醒；抑制状态持久化。修改阈值会开启新提醒周期。
-- 先订阅再刷新；若抑制状态无法持久保存，返回 `alertPersistenceFailed=true`，不反复发提醒；余额本身仍可用。
+- 先订阅再刷新；若提醒状态无法持久保存，返回 `alertPersistenceFailed=true`，提醒仍在本次运行中显示（2026-12-09 前是不发事件），不反复发提醒；余额本身仍可用。
+- 账户绑定（2026-12-09，Astra 复核 #6～#8）：余额、更新时间、5 分钟节流、已通知状态和待展示提醒都绑定到账户指纹（每次安装随机盐的 SHA-256，截取 128 位，Core 内部实现，已与标准向量核对；从不保存 Key）。配置版本变化时重新比对，Key 更换或删除就清空这些状态、保留阈值；只换模型不清空。查询期间 Key 变了，旧 Key 的结果或失败一律按 `.cancelled` 丢弃，不写入、不节流新账户。偏好文件升为 v2（salt / account / pending），v1 只保留阈值，余额仍低时会重新提醒一次。
+- 待展示提醒按币种持久化（与已通知状态同一次写入，然后才发事件），没有订阅者或 App 退出都不丢；用户关闭、余额回升、阈值修改、Key 更换或删除时撤销。`lowBalanceEvents()` 只是实时信号，界面以 `pendingLowBalanceAlerts()` 为准；首页按币种逐条显示、逐条关闭。
+- 自动查余额不再要求所有绑定模型都在目录里：`KeyStatus.allowsBalanceCheck` 对可用和暂时无法验证都放行，只有 Key 被拒或未配置时暂停。无法验证的 DeepSeek Key 按新增的 `KeyRecheckBackoff` 在 1、5、15、30 分钟后自动重检，之后停止，直到手动「重新检测」或配置变化；余额卡片显示暂停或受限的原因。前台每 60 秒检查一轮，余额查询仍最多 5 分钟一次。
+- 公开接口：`snapshot()` 改为 async；新增 `pendingLowBalanceAlerts()`、`dismissLowBalanceAlert(_:)`、`KeyRecheckBackoff`；`LowBalanceEvent` 为 Equatable。测试：`DeepSeekBalanceAccountTests`（10 项）。
 - Claude 只在前台使用期间安排 checkWhileActive；离开前台停止调度。不注册后台常驻、推送服务器或通知 UI。
 
 ## OpenAI 用量

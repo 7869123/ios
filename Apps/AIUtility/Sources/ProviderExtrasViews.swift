@@ -176,14 +176,19 @@ extension ReasoningEffort {
                     Button("保存") { saveThreshold(currency) }.buttonStyle(.bordered)
                 }
             }
-            Text("设置了阈值时，App 在前台最多每 5 分钟查询一次（不设阈值就不查询，也不占用翻译的会话请求次数）；余额低于阈值时在首页提醒，关闭前一直保留，回到阈值以上后再次低于才会再提醒。两种币种分别设置，不做汇率换算。查询使用已保存的 DeepSeek Key，不调用模型、不产生费用。")
+            Text("设置了阈值时，App 在前台最多每 5 分钟查询一次（不设阈值就不查询，也不占用翻译的会话请求次数）；余额低于阈值时在首页提醒，关闭前一直保留，回到阈值以上后再次低于才会再提醒。两种币种分别设置，不做汇率换算。查询使用已保存的 DeepSeek Key，不调用模型、不产生费用。更换或删除 Key 后，旧账户的余额和提醒会被清除，阈值保留。")
                 .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+            if let note = app.balanceMonitoringNote {
+                Label(note, systemImage: "pause.circle").font(.caption).foregroundStyle(UtilityTheme.poc)
+            }
             if let message { Text(message).font(.caption).foregroundStyle(UtilityTheme.inkSecondary) }
             if snapshot?.alertPersistenceFailed == true {
                 Text("提醒状态没能保存，可能会重复提醒。").font(.caption).foregroundStyle(UtilityTheme.poc)
             }
         }
-        .task { await load() }
+        .task { await loadThresholds() }
+        // Also after a Key save, replacement or deletion: the monitor then discards the previous account's balance.
+        .task(id: app.status(of: .deepSeek)) { snapshot = await app.services.deepSeekBalance.snapshot() }
     }
 
     private var isStale: Bool { if case .failed = snapshot?.status { true } else { false } }
@@ -192,8 +197,7 @@ extension ReasoningEffort {
         value.formatted(.number.precision(.fractionLength(2)))
     }
 
-    private func load() async {
-        snapshot = await app.services.deepSeekBalance.snapshot()
+    private func loadThresholds() async {
         for currency in BalanceCurrency.allCases {
             if let value = try? await app.services.deepSeekBalance.threshold(for: currency) {
                 thresholds[currency] = "\(value)"
@@ -208,8 +212,11 @@ extension ReasoningEffort {
             do { snapshot = try await app.services.deepSeekBalance.refresh() }
             catch {
                 snapshot = await app.services.deepSeekBalance.snapshot()
-                message = UserFacingError.text(error)
+                // Cancelled here means the Key or model changed while the query ran; its result was discarded.
+                message = AIUtilityError.sanitized(error) == .cancelled
+                    ? "查询期间 Key 或模型已变更，这次结果已丢弃，请重新刷新。" : UserFacingError.text(error)
             }
+            await app.reloadLowBalanceAlerts() // A recovered balance withdraws its home-page alert without an event.
         }
     }
 
@@ -227,6 +234,7 @@ extension ReasoningEffort {
             do {
                 try await app.services.deepSeekBalance.setThreshold(value, for: currency)
                 message = value == nil ? "已关闭 \(currency.rawValue) 低余额提醒。" : "已保存 \(currency.rawValue) 提醒阈值。"
+                await app.reloadLowBalanceAlerts() // The alert measured against the old threshold is withdrawn.
             } catch { message = "阈值保存失败。" }
         }
     }

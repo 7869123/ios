@@ -5,7 +5,8 @@ import AIUtilityAppleServices
 /// Result of checking one provider's saved Key. Checked once per cold start (and again after the
 /// user saves, replaces or switches in Settings; a deletion shows 「未配置」 directly) by listing the
 /// provider's model catalogue with the saved Key: a free, non-generating request that proves the Key
-/// is accepted. Each check reserves one call in the session budget (no output tokens).
+/// is accepted. Each check reserves one call in the session budget (no output tokens). An unverifiable
+/// DeepSeek Key is also re-checked in the foreground at most four times (see `recheckDeepSeekKeyIfDue`).
 enum KeyStatus: Equatable, Sendable {
     case unknown
     case checking
@@ -37,7 +38,15 @@ enum KeyStatus: Equatable, Sendable {
         }
     }
 
-    var isUsable: Bool { if case .available(true) = self { true } else { false } }
+    /// Automatic balance checks need only a Key that is not known to be bad: the balance endpoint does not use the
+    /// bound models, so a model missing from the catalogue does not pause them, and a Key that could not be checked
+    /// (offline start) is still queried; the balance request itself reports a rejected Key.
+    var allowsBalanceCheck: Bool {
+        switch self {
+        case .available, .unverified: true
+        case .unknown, .checking, .notConfigured, .rejected: false
+        }
+    }
 }
 
 enum KeyHealthChecker {
@@ -76,6 +85,7 @@ enum KeyHealthChecker {
 extension AppModel {
     /// Cold-start check (and 「重新检测」) of every provider, run concurrently; results land on the main actor.
     func checkAllKeys() async {
+        deepSeekKeyRecheck.reset() // A manual re-check also restarts the automatic retries after an unverifiable result.
         let tickets = ProviderID.allCases.map { beginKeyCheck($0) }
         let services = self.services
         await withTaskGroup(of: (KeyCheckTracker.Ticket, KeyStatus?).self) { group in
@@ -91,6 +101,7 @@ extension AppModel {
     /// dropped and the provider shows 「检测中」 until the new configuration has been checked.
     func keyConfigurationChanged(_ provider: ProviderID) {
         keyChecks.configurationChanged(provider)
+        if provider == .deepSeek { deepSeekKeyRecheck.reset(); reloadLowBalanceAlertsSoon() }
         startKeyCheck(provider)
     }
 
@@ -98,6 +109,36 @@ extension AppModel {
     func keyRemoved(_ provider: ProviderID) {
         keyChecks.configurationChanged(provider)
         keyStatus[provider] = .notConfigured
+        if provider == .deepSeek { deepSeekKeyRecheck.reset(); reloadLowBalanceAlertsSoon() }
+    }
+
+    /// The balance monitor drops the previous account's alerts when the Key changes; refresh the home page's copy.
+    private func reloadLowBalanceAlertsSoon() {
+        Task { [weak self] in await self?.reloadLowBalanceAlerts() }
+    }
+
+    /// Foreground loop: a DeepSeek Key that could not be checked (offline start, timeout, rate limit) is checked again
+    /// after 1, 5, 15 and 30 minutes, then automatic re-checks stop until 「重新检测」 or a configuration change.
+    func recheckDeepSeekKeyIfDue(now: Date = Date()) {
+        guard status(of: .deepSeek) == .unverified, deepSeekKeyRecheck.isDue(at: now) else { return }
+        startKeyCheck(.deepSeek)
+    }
+
+    /// Why automatic low-balance reminders are paused or limited right now; nil while they run normally. Whether a
+    /// threshold is set is explained by the balance card itself.
+    var balanceMonitoringNote: String? {
+        switch status(of: .deepSeek) {
+        case .unknown, .checking: return nil
+        case .notConfigured: return "未保存 DeepSeek Key，自动余额提醒未运行。"
+        case .rejected: return "DeepSeek Key 失效，自动余额提醒已暂停；更换 Key 后恢复。"
+        case .available(let listed):
+            return listed ? nil : "有绑定的模型已不在模型目录中；余额查询和提醒不受影响。"
+        case .unverified:
+            if let next = deepSeekKeyRecheck.nextAttempt {
+                return "暂时无法验证 DeepSeek Key（网络或服务异常）。余额仍按计划查询，\(next.formatted(date: .omitted, time: .shortened)) 后自动重新检测 Key。"
+            }
+            return "多次无法验证 DeepSeek Key，已停止自动重新检测；余额仍按计划查询。可在「Key 状态」中点「重新检测」。"
+        }
     }
 
     func status(of provider: ProviderID) -> KeyStatus { keyStatus[provider] ?? .unknown }
@@ -132,6 +173,9 @@ extension AppModel {
         }
         guard keyChecks.finish(ticket) else { return false }
         keyStatus[ticket.provider] = status
+        if ticket.provider == .deepSeek {
+            if status == .unverified { deepSeekKeyRecheck.recordFailure(at: Date()) } else { deepSeekKeyRecheck.reset() }
+        }
         return true
     }
 }

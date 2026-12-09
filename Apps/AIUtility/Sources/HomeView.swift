@@ -155,17 +155,18 @@ import AIUtilityCore
         }
     }
 
-    /// DeepSeek balance fell below the user's threshold (shown once per low-balance period).
-    @ViewBuilder private var lowBalanceNotice: some View {
-        if let event = app.lowBalance {
+    /// DeepSeek balance fell below the user's threshold: one banner per currency, kept until closed (once per
+    /// low-balance period), and only for the Key saved now.
+    private var lowBalanceNotice: some View {
+        ForEach(app.lowBalanceAlerts, id: \.currency) { event in
             HStack(spacing: 12) {
                 Image(systemName: "creditcard.trianglebadge.exclamationmark").font(.body.weight(.semibold)).foregroundStyle(UtilityTheme.poc)
                 Text("DeepSeek 余额 \(DeepSeekBalanceCard.money(event.total)) \(event.currency.rawValue)，已低于提醒阈值 \(DeepSeekBalanceCard.money(event.threshold))。")
                     .font(.subheadline).foregroundStyle(UtilityTheme.ink).multilineTextAlignment(.leading)
                 Spacer(minLength: 8)
                 Button("去设置") { open(.settings) }.font(.subheadline.weight(.semibold))
-                Button { app.lowBalance = nil } label: { Image(systemName: "xmark") }
-                    .accessibilityLabel("关闭提醒")
+                Button { app.dismissLowBalance(event) } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("关闭 \(event.currency.rawValue) 提醒")
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
             .glassSurface(RoundedRectangle(cornerRadius: 14))

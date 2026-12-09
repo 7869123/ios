@@ -122,11 +122,12 @@ extension AIUtilityApp {
     @Published var screenshotProvider: ProviderID {
         didSet { UserDefaults.standard.set(screenshotProvider.rawValue, forKey: "screenshotProvider") }
     }
-    /// Latest low-balance event from the DeepSeek monitor, shown on the home page until dismissed. Persisted:
-    /// the monitor records "already notified" on disk, so an in-memory-only banner could be lost for good.
-    @Published var lowBalance: LowBalanceNotice? {
-        didSet { LowBalanceNotice.store(lowBalance) }
-    }
+    /// Undismissed low-balance alerts of the saved DeepSeek Key, at most one per currency, shown on the home page.
+    /// The monitor keeps them on disk, bound to the Key, until dismissed; this is the copy the home page shows.
+    @Published private(set) var lowBalanceAlerts: [LowBalanceEvent] = []
+    private var lowBalanceReads: UInt64 = 0
+    /// Automatic re-checks of a DeepSeek Key that could not be verified (see KeyHealth.swift).
+    @Published var deepSeekKeyRecheck = KeyRecheckBackoff()
     private var balanceLoop: Task<Void, Never>?
     @Published var subtitleProvider: ProviderID {
         didSet { UserDefaults.standard.set(subtitleProvider.rawValue, forKey: "subtitleProvider") }
@@ -134,24 +135,48 @@ extension AIUtilityApp {
     init() {
         screenshotProvider = ProviderID(rawValue: UserDefaults.standard.string(forKey: "screenshotProvider") ?? "") ?? .openAI
         subtitleProvider = ProviderID(rawValue: UserDefaults.standard.string(forKey: "subtitleProvider") ?? "") ?? .openAI
-        lowBalance = LowBalanceNotice.stored()
+        // Earlier versions kept one banner here without the account it belonged to; the monitor now keeps the alerts.
+        UserDefaults.standard.removeObject(forKey: "deepSeekLowBalanceNotice")
         // Cold start: AppModel is created once per process, so this runs once per launch.
         Task { [weak self] in await self?.checkAllKeys() }
         Task { [weak self] in await self?.watchLowBalance() }
     }
 
+    /// Subscribes first, then reads the stored alerts, so one raised before the subscription (or in an earlier launch)
+    /// still shows. Each live event re-reads the stored list, which holds every currency.
     private func watchLowBalance() async {
-        guard let events = try? await services.deepSeekBalance.lowBalanceEvents() else { return }
-        for await event in events {
-            lowBalance = LowBalanceNotice(currency: event.currency, total: event.total, threshold: event.threshold)
+        let events = try? await services.deepSeekBalance.lowBalanceEvents()
+        await reloadLowBalanceAlerts()
+        guard let events else { return }
+        for await _ in events { await reloadLowBalanceAlerts() }
+    }
+
+    /// Re-reads the monitor's alerts; a read overtaken by a newer one is dropped.
+    func reloadLowBalanceAlerts() async {
+        lowBalanceReads &+= 1
+        let read = lowBalanceReads
+        let alerts = await services.deepSeekBalance.pendingLowBalanceAlerts()
+        guard read == lowBalanceReads else { return }
+        lowBalanceAlerts = alerts
+    }
+
+    /// The user closed one alert on the home page; it stays closed after a restart.
+    func dismissLowBalance(_ alert: LowBalanceEvent) {
+        lowBalanceReads &+= 1 // A read already under way may still hold the closed alert: drop it.
+        lowBalanceAlerts.removeAll { $0 == alert }
+        Task { [weak self] in
+            guard let self else { return }
+            try? await self.services.deepSeekBalance.dismissLowBalanceAlert(alert)
+            await self.reloadLowBalanceAlerts()
         }
     }
 
     private var isForeground = false
 
     /// Foreground only: checks the DeepSeek balance (the monitor throttles to once per 5 minutes) while the app is
-    /// active, a DeepSeek Key is usable and at least one reminder threshold is set (queries have their own counter in
-    /// AIUtilityServices, separate from translation). Stops when the app leaves the foreground.
+    /// active, the DeepSeek Key is not known to be bad and at least one reminder threshold is set (queries have their
+    /// own counter in AIUtilityServices, separate from translation). The loop ticks every minute so an unverifiable
+    /// Key is re-checked on its backoff schedule. Stops when the app leaves the foreground.
     func setForeground(_ active: Bool) {
         isForeground = active
         balanceLoop?.cancel(); balanceLoop = nil
@@ -159,15 +184,16 @@ extension AIUtilityApp {
         balanceLoop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
+                self.recheckDeepSeekKeyIfDue()
                 await self.checkBalanceIfWanted()
-                try? await Task.sleep(for: .seconds(300))
+                try? await Task.sleep(for: .seconds(60))
             }
         }
     }
 
     /// Also called right after the DeepSeek Key check finishes, so a cold start does not wait 5 minutes.
     func checkBalanceIfWanted() async {
-        guard isForeground, status(of: .deepSeek).isUsable else { return }
+        guard isForeground, status(of: .deepSeek).allowsBalanceCheck else { return }
         var wanted = false
         for currency in BalanceCurrency.allCases {
             // `try?` flattens to Decimal?: nil means no threshold (or unreadable, which also skips polling).
@@ -175,6 +201,8 @@ extension AIUtilityApp {
         }
         guard wanted else { return }
         _ = try? await services.deepSeekBalance.checkWhileActive()
+        // A check can also withdraw an alert (balance recovered above the threshold) without sending an event.
+        await reloadLowBalanceAlerts()
     }
 }
 
@@ -257,21 +285,6 @@ extension AppModel {
             let saved = (try? await preferences.saveLanguages(value, for: feature)) != nil
             self.languageSelections.finishSave(ticket, succeeded: saved)
         }
-    }
-}
-
-/// App-side copy of a low-balance event, kept in UserDefaults until the user dismisses it.
-struct LowBalanceNotice: Codable, Equatable {
-    let currency: BalanceCurrency
-    let total: Decimal
-    let threshold: Decimal
-    private static let key = "deepSeekLowBalanceNotice"
-    static func stored() -> LowBalanceNotice? {
-        UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode(LowBalanceNotice.self, from: $0) }
-    }
-    static func store(_ notice: LowBalanceNotice?) {
-        if let notice, let data = try? JSONEncoder().encode(notice) { UserDefaults.standard.set(data, forKey: key) }
-        else { UserDefaults.standard.removeObject(forKey: key) }
     }
 }
 
