@@ -59,40 +59,20 @@ public struct NetworkCAICTTransport: CAICTTransport {
         return response
     }
 
-    public func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter) async throws {
+    /// Every byte sent or read on this connection is first reserved from `budget` (`CAICTDataStream`): reads ask
+    /// the socket for at most the reserved amount, so the shared limit holds however many connections run.
+    public func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter,
+                       budget: ByteBudget) async throws {
+        guard !budget.isExhausted else { return }
         let connection = TCPConnection(host: host, port: port)
         defer { connection.close() }
         try await connection.open(timeout: 5)
-        try await connection.send(request)
-        if let filler, !filler.isEmpty {
-            let preamble = Int64(request.count - (HTTPWire.headerEnd([UInt8](request)) ?? request.count))
-            var sent = preamble
-            while !Task.isCancelled && sent + Int64(filler.count) <= CAICT.uploadDeclaredLength {
-                try await connection.send(filler)
-                sent += Int64(filler.count)
-                counter.add(filler.count)
-            }
-            return
-        }
-        // Download: check the status line first (a refused key answers 403 with a short page), then count body bytes.
-        var head: [UInt8] = []
-        while true {
-            guard let chunk = try await connection.receive(maximum: 16_384) else { throw NetworkToolError.unexpectedResponse }
-            head += chunk
-            if let end = HTTPWire.headerEnd(head) {
-                let code = HTTPWire.status(ofHead: head) ?? 0
-                guard code == 200 else { throw NetworkToolError.httpStatus(code) }
-                counter.add(head.count - end)
-                break
-            }
-            guard head.count <= 16_384 else { throw NetworkToolError.unexpectedResponse }
-        }
-        while let chunk = try await connection.receive(maximum: 262_144) { counter.add(chunk.count) }
+        try await CAICTDataStream.run(connection, request: request, upload: filler, counter: counter, budget: budget)
     }
 }
 
 /// async wrappers over one NWConnection (TCP, no TLS).
-final class TCPConnection: @unchecked Sendable {
+final class TCPConnection: CAICTDataChannel, @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "aiutility.tcp")
 

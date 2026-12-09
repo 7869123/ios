@@ -59,22 +59,40 @@ public enum CAICT {
         return CAICTLocation(ip: ip, province: field(1), city: field(2), isp: isp)
     }
 
-    /// JSON array of {hostid, pname, city, port, hostname, hostip}; entries without a literal address are dropped.
-    public static func nodes(_ data: Data) -> [CAICTNode] {
-        guard let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return [] }
+    /// JSON array of {hostid, pname, city, port, hostname, hostip}. Only entries whose `hostip` is a public unicast
+    /// IP literal (`IPLiteral.isPublicUnicast`) with a non-zero port are kept; the host is stored in canonical form.
+    public static func nodes(_ data: Data) -> [CAICTNode] { nodeDirectory(data).nodes }
+
+    /// The accepted nodes, and how many entries named an address the policy refuses (host names, private,
+    /// loopback, link-local, CGNAT, multicast, reserved or documentation ranges ...). The list may come over plain
+    /// HTTP, so it decides nothing about where this app connects beyond these checked literals.
+    static func nodeDirectory(_ data: Data) -> (nodes: [CAICTNode], rejected: Int) {
+        guard let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return ([], 0) }
         var out: [CAICTNode] = []
+        var rejected = 0
         for entry in list.prefix(30) {
             func text(_ key: String) -> String? {
                 if let value = entry[key] as? String { return value }
                 if let value = entry[key] as? Int { return String(value) }
                 return nil
             }
-            guard let host = text("hostip")?.trimmingCharacters(in: .whitespaces), IPAddressText.family(host) != nil,
-                  let portText = text("port"), let port = UInt16(portText.trimmingCharacters(in: .whitespaces)), port > 0 else { continue }
+            // An entry without any address is malformed, not a refused address: it is only skipped.
+            guard let hostText = text("hostip") else { continue }
+            guard let address = IPLiteral(hostText.trimmingCharacters(in: .whitespaces)), address.isPublicUnicast else {
+                rejected += 1
+                continue
+            }
+            guard let portText = text("port"), let port = UInt16(portText.trimmingCharacters(in: .whitespaces)), port > 0 else { continue }
+            let host = address.text
             out.append(CAICTNode(id: clean(text("hostid") ?? host), name: clean(text("hostname") ?? ""), province: clean(text("pname") ?? ""),
                                  city: clean(text("city") ?? ""), host: host, port: port))
         }
-        return out
+        return (out, rejected)
+    }
+
+    /// The single target check before any connection to a node: a public unicast IP literal and a non-zero port.
+    static func allowsConnection(to node: CAICTNode) -> Bool {
+        node.port > 0 && (IPLiteral(node.host)?.isPublicUnicast ?? false)
     }
 
     public static func nodeListURL(server: URL, location: CAICTLocation) -> URL? {
@@ -190,6 +208,70 @@ public enum CAICT {
     }
 }
 
+/// Application-layer bytes one transfer phase may move on its data connections, shared by all of them: HTTP
+/// request bytes sent (headers, multipart preamble, upload body) and response bytes read (status line, headers,
+/// body). Every connection reserves before it sends or reads a chunk and reads at most what it reserved, so the
+/// total never exceeds the limit however many connections run or how fast the link is. This is application data,
+/// not billed traffic: TCP/IP headers, retransmissions, control-server requests, handshake probes and whatever a
+/// node had already sent into the system's receive buffer when a connection is closed are not counted, so the
+/// traffic a carrier bills is somewhat higher than this figure.
+/// Once nothing is left (a `reserve` finds the budget empty, or a request no longer fits in `reserveAll`) the budget
+/// closes: no connection gets anything more (bytes given back afterwards only correct `used`), so every connection
+/// stops instead of reading on or reconnecting for crumbs that other connections give back.
+public final class ByteBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private let limit: Int64
+    private var available: Int64
+    private var closed = false
+    public init(limit: Int64) {
+        self.limit = max(0, limit); available = max(0, limit)
+    }
+
+    /// Takes up to `wanted` bytes and returns how many were granted (0 once nothing is left). Granted bytes count
+    /// as used unless given back with `refund`.
+    public func reserve(_ wanted: Int) -> Int {
+        guard wanted > 0 else { return 0 }
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, available > 0 else {
+            closed = true
+            return 0
+        }
+        let granted = min(Int64(wanted), available)
+        available -= granted
+        return Int(granted)
+    }
+
+    /// Takes exactly `bytes`, or nothing (false) when less is left.
+    public func reserveAll(_ bytes: Int) -> Bool {
+        guard bytes >= 0 else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard !closed, Int64(bytes) <= available else {
+            closed = true
+            return false
+        }
+        available -= Int64(bytes)
+        return true
+    }
+
+    /// Gives back the part of a reservation that was not sent or did not arrive.
+    public func refund(_ bytes: Int) {
+        guard bytes > 0 else { return }
+        lock.lock(); available = min(limit, available + Int64(bytes)); lock.unlock()
+    }
+
+    /// Bytes reserved and not given back. Once every connection has stopped, the bytes the phase moved.
+    public var used: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        return limit - available
+    }
+
+    /// Nothing more will be handed out: connections stop instead of reading or sending more.
+    public var isExhausted: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closed || available <= 0
+    }
+}
+
 /// Running total shared by the transfer connections and the sampler.
 public final class ByteCounter: @unchecked Sendable {
     private let lock = NSLock()
@@ -223,8 +305,85 @@ public protocol CAICTTransport: Sendable {
     /// One small request on a new connection, read until the node closes it.
     func exchange(host: String, port: UInt16, request: Data) async throws -> HTTPWire.Response
     /// Sends `request`, then counts response body bytes (download, `filler` nil) or keeps sending `filler`
-    /// (upload) into `counter`, until cancelled, the node closes, or the declared upload length is reached.
-    func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter) async throws
+    /// (upload) into `counter`, until cancelled, the node closes, the declared upload length is reached, or
+    /// `budget` is spent. Every byte sent or read is reserved from `budget` first (`CAICTDataStream.run`).
+    func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter,
+                budget: ByteBudget) async throws
+}
+
+/// The byte-moving side of one open data connection (raw TCP on Apple platforms, a fake in tests).
+protocol CAICTDataChannel: Sendable {
+    func send(_ data: Data) async throws
+    /// Next bytes (at most `maximum`), an empty chunk when nothing new arrived yet, nil once the peer closed.
+    func receive(maximum: Int) async throws -> Data?
+}
+
+/// One data connection's transfer under a shared `ByteBudget`: nothing is sent or read without a reservation,
+/// and the connection ends as soon as the budget has nothing left.
+enum CAICTDataStream {
+    static let headLimit = 16_384
+    static let readChunk = 262_144
+
+    static func run(_ channel: some CAICTDataChannel, request: Data, upload filler: Data?, counter: ByteCounter,
+                    budget: ByteBudget) async throws {
+        // The request itself (headers, and the multipart preamble for upload) is application data too.
+        guard budget.reserveAll(request.count) else { return }
+        try await channel.send(request)
+        if let filler, !filler.isEmpty {
+            let preamble = Int64(request.count - (HTTPWire.headerEnd([UInt8](request)) ?? request.count))
+            var sent = preamble
+            while !Task.isCancelled && sent + Int64(filler.count) <= CAICT.uploadDeclaredLength {
+                let granted = budget.reserve(filler.count)
+                guard granted > 0 else { return }
+                // Reserved bytes stay counted even if the send fails: they may have left already.
+                try await channel.send(granted == filler.count ? filler : filler.prefix(granted))
+                sent += Int64(granted)
+                counter.add(granted)
+                if granted < filler.count { return }
+            }
+            return
+        }
+        // Download: check the status line first (a refused key answers 403 with a short page), then count body bytes.
+        var head: [UInt8] = []
+        while true {
+            let granted = budget.reserve(headLimit)
+            guard granted > 0 else { return }
+            guard let chunk = try await receive(channel, granted: granted, budget: budget) else { throw NetworkToolError.unexpectedResponse }
+            head += chunk
+            if let end = HTTPWire.headerEnd(head) {
+                let code = HTTPWire.status(ofHead: head) ?? 0
+                guard code == 200 else { throw NetworkToolError.httpStatus(code) }
+                counter.add(head.count - end)
+                break
+            }
+            guard head.count <= headLimit else { throw NetworkToolError.unexpectedResponse }
+        }
+        while !Task.isCancelled {
+            let granted = budget.reserve(readChunk)
+            guard granted > 0 else { return }
+            guard let chunk = try await receive(channel, granted: granted, budget: budget) else { return }
+            counter.add(chunk.count)
+        }
+    }
+
+    /// Reads at most the `granted` (reserved) bytes and gives back the part that did not arrive.
+    private static func receive(_ channel: some CAICTDataChannel, granted: Int, budget: ByteBudget) async throws -> Data? {
+        let chunk: Data?
+        do {
+            chunk = try await channel.receive(maximum: granted)
+        } catch {
+            budget.refund(granted)
+            throw error
+        }
+        guard let chunk else {
+            budget.refund(granted)
+            return nil
+        }
+        // A channel never returns more than asked; if one did, the excess is not taken into account or counted.
+        let accepted = chunk.count > granted ? chunk.prefix(granted) : chunk
+        budget.refund(granted - accepted.count)
+        return accepted
+    }
 }
 
 public struct CAICTPlan: Sendable {
@@ -237,7 +396,8 @@ public struct CAICTPlan: Sendable {
     public var warmupSeconds: TimeInterval
     public var sampleInterval: TimeInterval
     public var loadedProbeInterval: TimeInterval
-    /// Both directions together; download may use this share, upload gets what is left.
+    /// Both directions together; download may use this share, upload gets what is left. Application-layer bytes
+    /// on the data connections, reserved before every chunk (`ByteBudget`), so it is never exceeded.
     public var maxTotalBytes: Int64
     public var downloadShare: Double
     /// Nodes tried for a session, fastest handshake first.
@@ -349,22 +509,29 @@ public struct CAICTSpeedTest: Sendable {
         throw lastError
     }
 
+    /// Nodes with a public unicast address from the first server that lists any. When servers listed nodes but
+    /// every address was refused by the policy, the test stops with `.untrustedNode` instead of `.noServer`.
     private func nodeList(_ location: CAICTLocation) async throws -> [CAICTNode] {
+        var refused = false
         for server in CAICT.controlServers {
             try Task.checkCancellation()
             guard let url = CAICT.nodeListURL(server: server, location: location),
                   let data = try? await transport.fetch(url, userAgent: CAICT.controlUserAgent) else { continue }
-            let nodes = CAICT.nodes(data)
-            if !nodes.isEmpty { return nodes }
+            let directory = CAICT.nodeDirectory(data)
+            if !directory.nodes.isEmpty { return directory.nodes }
+            if directory.rejected > 0 { refused = true }
         }
-        throw NetworkToolError.noServer
+        throw refused ? NetworkToolError.untrustedNode : NetworkToolError.noServer
     }
 
-    /// Fastest TCP handshake first; nodes that do not answer are dropped.
+    /// Fastest TCP handshake first; nodes that do not answer are dropped. This is the first connection to any node,
+    /// and every node used later (session, probes, transfers, release) comes from here: the address policy is
+    /// applied once more at this point.
     private func rank(_ nodes: [CAICTNode]) async -> [CAICTNode] {
         let transport = self.transport
+        let allowed = nodes.filter(CAICT.allowsConnection(to:))
         let timed = await withTaskGroup(of: (CAICTNode, TimeInterval?).self, returning: [(CAICTNode, TimeInterval)].self) { group in
-            for node in nodes {
+            for node in allowed {
                 group.addTask { (node, try? await transport.connectTime(host: node.host, port: node.port)) }
             }
             var out: [(CAICTNode, TimeInterval)] = []
@@ -401,11 +568,12 @@ public struct CAICTSpeedTest: Sendable {
             if let seconds = try? await transport.connectTime(host: node.host, port: node.port) { handshakes.append(seconds * 1000) }
             progress(SpeedTestProgress(phase: .latency, currentMbps: nil, bytesUsed: 0, completedRequests: index + 1))
         }
-        let usage = ByteCounter()
-        let downLimit = Int64(Double(plan.maxTotalBytes) * min(1, max(0, plan.downloadShare)))
-        let down = try await transfer(.download, node: node, key: key, limit: downLimit, usage: usage, progress: progress)
-        let up = try await transfer(.upload, node: node, key: key, limit: plan.maxTotalBytes - usage.total, usage: usage, progress: progress)
-        let used = usage.total
+        // Each phase has its own budget: download cannot take more than its share, upload gets exactly what is left.
+        let downLimit = min(plan.maxTotalBytes, Int64(Double(plan.maxTotalBytes) * min(1, max(0, plan.downloadShare))))
+        let down = try await transfer(.download, node: node, key: key, limit: downLimit, before: 0, progress: progress)
+        let up = try await transfer(.upload, node: node, key: key, limit: plan.maxTotalBytes - down.used, before: down.used,
+                                    progress: progress)
+        let used = down.used + up.used
         let result = SpeedTestResult(
             latencyMilliseconds: SpeedStatistics.median(handshakes), jitterMilliseconds: SpeedStatistics.jitter(handshakes),
             downloadMbps: down.mbps, uploadMbps: up.mbps,
@@ -423,6 +591,8 @@ public struct CAICTSpeedTest: Sendable {
         let loaded: [Double]
         let samples: Int
         let capped: Bool
+        /// Application-layer bytes this phase moved (its `ByteBudget`).
+        let used: Int64
     }
 
     private struct Sampled: Sendable {
@@ -431,16 +601,16 @@ public struct CAICTSpeedTest: Sendable {
     }
 
     /// Several connections for a fixed time, sampled at an interval: the average after warm-up and the peak.
-    private func transfer(_ direction: SpeedDirection, node: CAICTNode, key: String, limit: Int64, usage: ByteCounter,
+    /// All connections draw on one `ByteBudget` of `limit` bytes; the phase ends once it is spent.
+    private func transfer(_ direction: SpeedDirection, node: CAICTNode, key: String, limit: Int64, before: Int64,
                           progress: @escaping @Sendable (SpeedTestProgress) -> Void) async throws -> Transfer {
-        guard limit > 0 else { return Transfer(mbps: nil, peak: nil, loaded: [], samples: 0, capped: true) }
+        guard limit > 0 else { return Transfer(mbps: nil, peak: nil, loaded: [], samples: 0, capped: true, used: 0) }
         let transport = self.transport, plan = self.plan
         let connections = max(1, direction == .download ? plan.downloadConnections : plan.uploadConnections)
         let seconds = direction == .download ? plan.downloadSeconds : plan.uploadSeconds
         let filler: Data? = direction == .upload ? Self.filler : nil
         let phase: SpeedTestProgress.Phase = direction == .download ? .download : .upload
-        let counter = ByteCounter(), loaded = LatencyLog()
-        let before = usage.total
+        let counter = ByteCounter(), loaded = LatencyLog(), budget = ByteBudget(limit: limit)
         let clock = ContinuousClock()
         let start = clock.now
 
@@ -450,15 +620,16 @@ public struct CAICTSpeedTest: Sendable {
                     // A node closes the 1 GB stream when it is done: reconnect. Give up after repeated failures,
                     // so a refusing node is not hammered.
                     var failures = 0
-                    while !Task.isCancelled && failures < 3 {
+                    while !Task.isCancelled && failures < 3 && !budget.isExhausted {
                         let now = Int(Date().timeIntervalSince1970)
                         let request = direction == .download ? CAICT.downloadRequest(node: node, key: key, time: now)
                                                              : CAICT.uploadRequest(node: node, key: key, time: now)
                         do {
-                            try await transport.stream(host: node.host, port: node.port, request: request, upload: filler, counter: counter)
+                            try await transport.stream(host: node.host, port: node.port, request: request, upload: filler,
+                                                       counter: counter, budget: budget)
                             failures = 0
                         } catch {
-                            if Task.isCancelled { break }
+                            if Task.isCancelled || budget.isExhausted { break }
                             failures += 1
                             try? await Task.sleep(nanoseconds: 500_000_000)
                         }
@@ -484,8 +655,10 @@ public struct CAICTSpeedTest: Sendable {
                 if let mbps { state.rates.append((elapsed, mbps)) }
                 lastBytes = total
                 lastTime = now
-                progress(SpeedTestProgress(phase: phase, currentMbps: mbps, bytesUsed: before + total, completedRequests: state.rates.count))
-                if total >= limit { state.capped = true; break }
+                progress(SpeedTestProgress(phase: phase, currentMbps: mbps, bytesUsed: before + budget.used,
+                                           completedRequests: state.rates.count))
+                // The budget already stopped every connection; this only ends the phase.
+                if budget.isExhausted { state.capped = true; break }
                 if elapsed >= seconds { break }
                 // Nothing at all after a few seconds: every connection was refused.
                 if total == 0 && elapsed >= min(seconds, 4) { break }
@@ -494,14 +667,13 @@ public struct CAICTSpeedTest: Sendable {
             return state
         }
         let moved = counter.total
-        usage.add(Int(clamping: moved))
         try Task.checkCancellation()
         if moved == 0 && direction == .download { throw NetworkToolError.unexpectedResponse }
         let steady = sampled.rates.filter { $0.elapsed > plan.warmupSeconds }
         let used = (steady.isEmpty ? sampled.rates : steady).map(\.mbps)
         let mean = used.isEmpty || moved == 0 ? nil : used.reduce(0, +) / Double(used.count)
         return Transfer(mbps: mean, peak: moved == 0 ? nil : sampled.rates.map(\.mbps).max(), loaded: loaded.all,
-                        samples: used.count, capped: sampled.capped)
+                        samples: used.count, capped: sampled.capped || budget.isExhausted, used: budget.used)
     }
 
     /// 64 KB of random bytes, sent repeatedly (random so nothing on the path can compress it).

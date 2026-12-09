@@ -2,7 +2,10 @@ import Foundation
 import Testing
 @testable import AIUtilityNetwork
 
-// Only made-up data: documentation addresses (RFC 5737), placeholder place and node names.
+// Only made-up data: placeholder place and node names; documentation addresses (RFC 5737 / 3849) where an address
+// is only formatted or must be refused. Nodes the fake engine accepts need public addresses (the node list refuses
+// documentation ranges), so they use well-known public DNS resolver addresses. Every transport here is a fake:
+// nothing is contacted, and none of these is a China Academy of ICT node.
 
 @Suite("MD5")
 struct MD5Tests {
@@ -51,15 +54,16 @@ struct CAICTProtocolTests {
     }
 
     @Test func nodeList() {
+        // Public addresses (documentation ranges are refused since N03; see CAICTAddressPolicyTests).
         let json = #"""
-        [{"hostid":"80","pname":"示例省","city":"示例市","port":"65499","hostname":"示例电信","hostip":"198.51.100.10"},
-         {"hostid":"81","pname":"示例省","city":"另一市","port":65500,"hostname":"另一电信","hostip":"198.51.100.11"},
+        [{"hostid":"80","pname":"示例省","city":"示例市","port":"65499","hostname":"示例电信","hostip":"1.1.1.1"},
+         {"hostid":"81","pname":"示例省","city":"另一市","port":65500,"hostname":"另一电信","hostip":"1.0.0.1"},
          {"hostid":"82","pname":"x","city":"y","port":"65499","hostname":"坏地址","hostip":"node.example"},
-         {"hostid":"83","pname":"x","city":"y","port":"abc","hostname":"坏端口","hostip":"198.51.100.13"}]
+         {"hostid":"83","pname":"x","city":"y","port":"abc","hostname":"坏端口","hostip":"8.8.8.8"}]
         """#
         let nodes = CAICT.nodes(Data(json.utf8))
-        #expect(nodes.map(\.host) == ["198.51.100.10", "198.51.100.11"])
-        #expect(nodes.first == node)
+        #expect(nodes.map(\.host) == ["1.1.1.1", "1.0.0.1"])
+        #expect(nodes.first == CAICTNode(id: "80", name: "示例电信", province: "示例省", city: "示例市", host: "1.1.1.1", port: 65499))
         #expect(nodes.last?.port == 65500)
         #expect(CAICT.nodes(Data("[]".utf8)).isEmpty)
         #expect(CAICT.nodes(Data("<html>".utf8)).isEmpty)
@@ -149,8 +153,13 @@ struct HTTPWireTests {
     }
 }
 
-/// In-memory nodes: .10 refuses sessions (answers "-1-") but has the fastest handshake, .11 grants, .12 is slow.
+/// In-memory nodes: `refusing` refuses sessions (answers "-1-") but has the fastest handshake, `granting` grants,
+/// `slow` is slow, `unreachable` never answers a handshake.
 private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
+    static let refusing = "1.1.1.1", granting = "1.0.0.1", slow = "8.8.8.8", unreachable = "8.8.4.4"
+    static let publicNodes = [refusing, granting, slow, unreachable]
+    private static let names = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+
     /// Where the fake cancels the task that runs the test (simulating Stop at that moment).
     enum CancelPoint: Sendable {
         /// While fetching the server time, before any session is asked for.
@@ -168,8 +177,15 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
     private var grantExchangeCancelled: [Bool] = []
     private var gate: CheckedContinuation<Void, Never>?
     private var gateOpen = false
+    private var connectedHosts: [String] = []
     let grantingHost: String?
+    /// `hostip` values the node list returns, in order.
+    let listedHosts: [String]
+    /// Bytes per read on a download connection; each read and each upload send takes `tickNanoseconds`.
     let bytesPerTick: Int
+    let tickNanoseconds: UInt64
+    /// What the data connections actually moved.
+    let tally = ByteTally()
     let cancelAt: CancelPoint?
     /// Data connections are refused (the stream fails at once), so the download moves nothing.
     let refuseStreams: Bool
@@ -178,9 +194,10 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
     let grantReached: AsyncStream<String>
     private let grantReachedContinuation: AsyncStream<String>.Continuation
 
-    init(grantingHost: String? = "198.51.100.11", bytesPerTick: Int = 10_000, cancelAt: CancelPoint? = nil,
-         refuseStreams: Bool = false, holdGrant: Bool = false) {
-        self.grantingHost = grantingHost; self.bytesPerTick = bytesPerTick
+    init(grantingHost: String? = FakeCAICT.granting, listedHosts: [String] = FakeCAICT.publicNodes, bytesPerTick: Int = 10_000,
+         tickNanoseconds: UInt64 = 5_000_000, cancelAt: CancelPoint? = nil, refuseStreams: Bool = false, holdGrant: Bool = false) {
+        self.grantingHost = grantingHost; self.listedHosts = listedHosts
+        self.bytesPerTick = bytesPerTick; self.tickNanoseconds = tickNanoseconds
         self.cancelAt = cancelAt; self.refuseStreams = refuseStreams; self.holdGrant = holdGrant
         let pair = AsyncStream.makeStream(of: String.self)
         grantReached = pair.stream; grantReachedContinuation = pair.continuation
@@ -190,12 +207,15 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
     /// One entry per release: whether the task sending it was cancelled (it must not be).
     var releaseCancelled: [Bool] { lock.lock(); defer { lock.unlock() }; return releaseInCancelledTask }
     var asked: [String] { lock.lock(); defer { lock.unlock() }; return sessionRequests }
+    /// Every host a handshake was attempted to (ranking, latency and loaded-latency probes).
+    var connected: [String] { lock.lock(); defer { lock.unlock() }; return connectedHosts }
     /// One entry per granting dovalid exchange: whether its task was cancelled when the reply went back.
     var grantCancelled: [Bool] { lock.lock(); defer { lock.unlock() }; return grantExchangeCancelled }
     /// UUID-like session key (letters, digits and dashes, as the grant parser requires).
     static func key(for host: String) -> String { "0f8e2a6c-" + host.replacingOccurrences(of: ".", with: "-") }
     // NSLock may not be taken directly in async functions (Swift 6); these synchronous helpers do it.
     private func noteSession(_ host: String) { lock.lock(); sessionRequests.append(host); lock.unlock() }
+    private func noteConnect(_ host: String) { lock.lock(); connectedHosts.append(host); lock.unlock() }
     private func noteRelease(_ key: String, inCancelledTask: Bool) {
         lock.lock(); releasedKeys.append(key); releaseInCancelledTask.append(inCancelledTask); lock.unlock()
     }
@@ -232,12 +252,11 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
         #expect(userAgent.contains("CnSpeedtest"))
         if url.path.hasSuffix("getIpLocSP.php") { return Data(#"203.0.113.5|["中国","示例省","示例市","","电信"]|3|电信|1"#.utf8) }
         if url.path.hasSuffix("mobilematch_many.php") {
-            return Data(#"""
-            [{"hostid":"1","pname":"示例省","city":"甲市","port":"65499","hostname":"甲电信","hostip":"198.51.100.10"},
-             {"hostid":"2","pname":"示例省","city":"乙市","port":"65499","hostname":"乙电信","hostip":"198.51.100.11"},
-             {"hostid":"3","pname":"示例省","city":"丙市","port":"65499","hostname":"丙电信","hostip":"198.51.100.12"},
-             {"hostid":"4","pname":"示例省","city":"丁市","port":"65499","hostname":"丁电信","hostip":"198.51.100.13"}]
-            """#.utf8)
+            let entries = listedHosts.enumerated().map { item -> String in
+                let name = Self.names[item.offset % Self.names.count]
+                return #"{"hostid":"\#(item.offset + 1)","pname":"示例省","city":"\#(name)市","port":"65499","hostname":"\#(name)电信","hostip":"\#(item.element)"}"#
+            }
+            return Data(("[" + entries.joined(separator: ",") + "]").utf8)
         }
         if url.path.hasSuffix("time.php") {
             cancel(at: .serverTime)
@@ -247,11 +266,12 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
     }
 
     func connectTime(host: String, port: UInt16) async throws -> TimeInterval {
+        noteConnect(host)
         if wasGranted { cancel(at: .firstProbeAfterGrant) }
         switch host {
-        case "198.51.100.10": return 0.005
-        case "198.51.100.11": return 0.010
-        case "198.51.100.12": return 0.050
+        case Self.refusing: return 0.005
+        case Self.granting: return 0.010
+        case Self.slow: return 0.050
         default: throw NetworkToolError.timeout
         }
     }
@@ -278,13 +298,13 @@ private final class FakeCAICT: CAICTTransport, @unchecked Sendable {
         return HTTPWire.Response(status: 404, body: Data())
     }
 
-    func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter) async throws {
+    /// An endless stream through the production loop (`CAICTDataStream`), so the budget is enforced as on a device.
+    func stream(host: String, port: UInt16, request: Data, upload filler: Data?, counter: ByteCounter,
+                budget: ByteBudget) async throws {
         #expect(host == grantingHost)
         if refuseStreams { throw NetworkToolError.httpStatus(403) }
-        while true {
-            counter.add(bytesPerTick)
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
+        let channel = FakeDataChannel(upload: filler != nil, chunk: bytesPerTick, delayNanoseconds: tickNanoseconds, tally: tally)
+        try await CAICTDataStream.run(channel, request: request, upload: filler, counter: counter, budget: budget)
     }
 }
 
@@ -302,8 +322,8 @@ struct CAICTEngineTests {
         var phases: [SpeedTestProgress.Phase] = []
         for await update in stream.stream where phases.last != update.phase { phases.append(update.phase) }
 
-        #expect(fake.asked == ["198.51.100.10", "198.51.100.11"])
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.asked == [FakeCAICT.refusing, FakeCAICT.granting])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(outcome.node.name == "乙电信")
         #expect(outcome.location.city == "示例市")
         #expect((outcome.result.downloadMbps ?? 0) > 1)
@@ -327,6 +347,35 @@ struct CAICTEngineTests {
         #expect(outcome.result.stoppedByDataCap)
         #expect((clock.now - start).timeInterval < 4)
         #expect(fake.released.count == 1)
+        // The bytes the connections moved stay within the budget: download within its 75 % share, both together
+        // within the cap, and the reported figure covers everything that moved.
+        #expect(fake.tally.download <= 150_000)
+        #expect(fake.tally.total <= plan.maxTotalBytes)
+        #expect(outcome.result.bytesUsed <= plan.maxTotalBytes)
+        #expect(outcome.result.bytesUsed >= fake.tally.total)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func fastLinkWithManyConnectionsStaysWithinTheCap() async throws {
+        // 8 download and 4 upload connections at 256 KB per read every 0.2 ms: gigabytes per second, so the 0.5 s
+        // sampler on its own would overshoot the cap many times over.
+        var plan = quick
+        plan.downloadConnections = 8
+        plan.uploadConnections = 4
+        plan.sampleInterval = 0.5
+        plan.downloadSeconds = 5
+        plan.uploadSeconds = 5
+        plan.maxTotalBytes = 20_000_000
+        let fake = FakeCAICT(bytesPerTick: 262_144, tickNanoseconds: 200_000)
+        let outcome = try await CAICTSpeedTest(transport: fake, plan: plan).run()
+        #expect(outcome.result.stoppedByDataCap)
+        #expect(fake.tally.download <= 15_000_000)
+        #expect(fake.tally.total <= plan.maxTotalBytes)
+        #expect(outcome.result.bytesUsed <= plan.maxTotalBytes)
+        #expect(outcome.result.bytesUsed >= fake.tally.total)
+        // Download kept to its share, so upload still had budget and produced a result.
+        #expect(fake.tally.upload > 0)
+        #expect(outcome.result.uploadMbps != nil)
+        #expect(fake.released.count == 1)
     }
 
     @Test(.timeLimit(.minutes(1))) func stopReleasesTheKey() async throws {
@@ -337,7 +386,7 @@ struct CAICTEngineTests {
         try await Task.sleep(nanoseconds: 300_000_000)
         task.cancel()
         await #expect(throws: NetworkToolError.cancelled) { try await task.value }
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(fake.releaseCancelled == [false])
     }
 
@@ -346,12 +395,12 @@ struct CAICTEngineTests {
     @Test(.timeLimit(.minutes(1))) func normalEndReleasesOnceOutsideTheTask() async throws {
         let fake = FakeCAICT()
         _ = try await CAICTSpeedTest(transport: fake, plan: quick).run()
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(fake.releaseCancelled == [false])
     }
 
     @Test(.timeLimit(.minutes(1))) func stopWhileGrantIsOnTheWayReleasesOnlyTheGrantedKeyOnce() async {
-        // .10 refuses (no key, nothing to release); .11 grants, and Stop lands before its reply has been handled.
+        // `refusing` gives no key (nothing to release); `granting` grants, and Stop lands before its reply has been handled.
         let fake = FakeCAICT(holdGrant: true)
         let plan = quick
         let task = Task { try await CAICTSpeedTest(transport: fake, plan: plan).run() }
@@ -359,10 +408,10 @@ struct CAICTEngineTests {
         task.cancel()
         fake.openGate()
         await #expect(throws: NetworkToolError.cancelled) { try await task.value }
-        #expect(fake.asked == ["198.51.100.10", "198.51.100.11"])
+        #expect(fake.asked == [FakeCAICT.refusing, FakeCAICT.granting])
         // Stop did not cut the session request short, so the granted key was read and released.
         #expect(fake.grantCancelled == [false])
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(fake.releaseCancelled == [false])
     }
 
@@ -371,7 +420,7 @@ struct CAICTEngineTests {
         let plan = quick
         let task = Task { try await CAICTSpeedTest(transport: fake, plan: plan).run() }
         await #expect(throws: NetworkToolError.cancelled) { try await task.value }
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(fake.releaseCancelled == [false])
     }
 
@@ -387,15 +436,43 @@ struct CAICTEngineTests {
     @Test(.timeLimit(.minutes(1))) func failedMeasurementReleasesOnce() async {
         let fake = FakeCAICT(refuseStreams: true)
         await #expect(throws: NetworkToolError.unexpectedResponse) { try await CAICTSpeedTest(transport: fake, plan: quick).run() }
-        #expect(fake.released == [FakeCAICT.key(for: "198.51.100.11")])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
         #expect(fake.releaseCancelled == [false])
+    }
+
+    // Node address policy (N03): the list may come over plain HTTP, so only public unicast addresses are used.
+
+    @Test(.timeLimit(.minutes(1))) func nonPublicNodeListStopsBeforeAnyConnection() async {
+        let fake = FakeCAICT(listedHosts: ["198.51.100.10", "203.0.113.7", "192.0.2.1", "10.0.0.1", "100.64.0.1", "127.0.0.1",
+                                           "169.254.0.1", "224.0.0.1", "2001:db8::1", "fd00::1", "fe80::1", "::1",
+                                           "::ffff:192.0.2.1", "node.example"])
+        await #expect(throws: NetworkToolError.untrustedNode) { try await CAICTSpeedTest(transport: fake, plan: quick).run() }
+        #expect(fake.connected.isEmpty)
+        #expect(fake.asked.isEmpty)
+        #expect(fake.released.isEmpty)
+        #expect(fake.tally.total == 0)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func emptyNodeListIsNoServer() async {
+        let fake = FakeCAICT(listedHosts: [])
+        await #expect(throws: NetworkToolError.noServer) { try await CAICTSpeedTest(transport: fake, plan: quick).run() }
+        #expect(fake.connected.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func mixedNodeListConnectsOnlyToPublicNodes() async throws {
+        let fake = FakeCAICT(listedHosts: ["198.51.100.10", "10.0.0.1", FakeCAICT.granting, "2001:db8::1", "fe80::1"])
+        let outcome = try await CAICTSpeedTest(transport: fake, plan: quick).run()
+        #expect(outcome.node.host == FakeCAICT.granting)
+        #expect(Set(fake.connected) == [FakeCAICT.granting])
+        #expect(fake.asked == [FakeCAICT.granting])
+        #expect(fake.released == [FakeCAICT.key(for: FakeCAICT.granting)])
     }
 
     @Test(.timeLimit(.minutes(1))) func noGrantingNode() async {
         let fake = FakeCAICT(grantingHost: nil)
         await #expect(throws: NetworkToolError.noServer) { try await CAICTSpeedTest(transport: fake, plan: quick).run() }
         // Only the reachable nodes, fastest first, up to `candidates`.
-        #expect(fake.asked == ["198.51.100.10", "198.51.100.11", "198.51.100.12"])
+        #expect(fake.asked == [FakeCAICT.refusing, FakeCAICT.granting, FakeCAICT.slow])
         #expect(fake.released.isEmpty)
     }
 }

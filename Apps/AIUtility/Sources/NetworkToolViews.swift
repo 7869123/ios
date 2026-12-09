@@ -18,6 +18,7 @@ extension NetworkToolError {
         case .unsupportedPlatform: "这台设备不支持。"
         case .notConfigured: "还没有接入。"
         case .noServer: "没有可用的测速节点（节点忙、拒绝，或当前网络没有分配到节点）。"
+        case .untrustedNode: "测速节点地址不是公网地址，已停止测速（节点列表可能被网络篡改）。"
         }
     }
 }
@@ -230,7 +231,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
     }
 
     private static let cloudflareNote = "连接 speed.cloudflare.com，点「开始测速」后才发起。请求由小到大，下载和上传合计达到上限就不再发起新请求，网速很快时结果可能偏低。用蜂窝网络时会消耗相应流量。"
-    private static let caictNote = "连接信通院「全球网测」的控制服务器（dlcv2.cnspeedtest.cn）和它分配的测速节点（节点用明文 HTTP）。这是非官方接口：按开源实现还原，请求以官方安卓客户端的身份和一个每次随机生成的设备号发出，随时可能失效。按时间测：下载 8 条连接约 10 秒、上传 4 条连接约 8 秒，快速网络下用量大，达到上限提前结束；两次测速至少间隔 30 秒。需要中国大陆网络，开着 VPN / 代理时可能找不到节点。上传结果可能偏低（未与官方 App 核对）。"
+    private static let caictNote = "连接信通院「全球网测」的控制服务器（dlcv2.cnspeedtest.cn）和它分配的测速节点（节点用明文 HTTP）。这是非官方接口：按开源实现还原，请求以官方安卓客户端的身份和一个每次随机生成的设备号发出，随时可能失效。按时间测：下载 8 条连接约 10 秒、上传 4 条连接约 8 秒，快速网络下用量大，达到上限提前结束。上限按测速连接收发的应用数据严格计算，运营商实际计费会略高（含协议开销和关闭连接时已在途的数据）；只连接公网 IP 的节点，节点列表里没有公网地址时停止测速；两次测速至少间隔 30 秒。需要中国大陆网络，开着 VPN / 代理时可能找不到节点。上传结果可能偏低（未与官方 App 核对）。"
 
     private func progressRow(_ progress: SpeedTestProgress) -> some View {
         let phase: String = switch progress.phase {
