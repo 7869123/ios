@@ -248,3 +248,204 @@ public struct TranslationPromptEditor: Sendable {
         return ticket
     }
 }
+
+/// App-wide language pair per feature, shared by every window's translation page and the settings page, and used by
+/// both OCR and translation, so what the pickers show is what both of them use. Reads and saves are versioned per
+/// feature: a late read never replaces a newer selection, a read or save for one feature never touches the other, and
+/// only the newest save's outcome is reported. Selections are ignored until the feature has loaded.
+public struct TranslationLanguageSelections: Sendable {
+    public struct Ticket: Sendable, Equatable {
+        public let feature: TranslationFeature
+        let serial: UInt64
+    }
+    public enum Problem: Sendable, Equatable { case loadFailed, saveFailed }
+
+    private var values: [TranslationFeature: TranslationLanguages] = [:]
+    private var loading: [TranslationFeature: Ticket] = [:]
+    private var saving: [TranslationFeature: Ticket] = [:]
+    private var problems: [TranslationFeature: Problem] = [:]
+    private var serial: UInt64 = 0
+    public init() {}
+
+    /// Nil until the saved pair (or, after a failed first read, the defaults) has been loaded.
+    public func languages(for feature: TranslationFeature) -> TranslationLanguages? { values[feature] }
+    public func problem(for feature: TranslationFeature) -> Problem? { problems[feature] }
+    public func isSaving(_ feature: TranslationFeature) -> Bool { saving[feature] != nil }
+
+    /// Starts a (re)read of the saved pair. Nil while a save is pending or after a save failed: the selection in memory
+    /// is newer than the file then, and stays in use for this session.
+    public mutating func beginLoad(_ feature: TranslationFeature) -> Ticket? {
+        guard saving[feature] == nil, problems[feature] != .saveFailed else { return nil }
+        let ticket = next(feature)
+        loading[feature] = ticket
+        return ticket
+    }
+    /// `value` nil means the read failed: the pair already shown stays, or the defaults are used when none was loaded.
+    /// Returns false and changes nothing for a read superseded by a newer read or by a selection.
+    @discardableResult public mutating func finishLoad(_ ticket: Ticket, value: TranslationLanguages?) -> Bool {
+        let feature = ticket.feature
+        guard loading[feature] == ticket else { return false }
+        loading[feature] = nil
+        if let value {
+            values[feature] = value
+            problems[feature] = nil
+        } else {
+            if values[feature] == nil { values[feature] = TranslationLanguages() }
+            problems[feature] = .loadFailed
+        }
+        return true
+    }
+    /// A choice made by the user. Applies at once (OCR and translation use it immediately) and supersedes any read in
+    /// progress. Returns the ticket to save it with, or nil when the feature is not loaded yet or nothing changed.
+    public mutating func select(_ value: TranslationLanguages, for feature: TranslationFeature) -> Ticket? {
+        guard let current = values[feature], current != value else { return nil }
+        values[feature] = value
+        loading[feature] = nil
+        let ticket = next(feature)
+        saving[feature] = ticket
+        return ticket
+    }
+    /// True while `ticket` is the newest selection of its feature. An older save can be skipped: the newer one writes.
+    public func isLatestSave(_ ticket: Ticket) -> Bool { saving[ticket.feature] == ticket }
+    /// Records the newest save's outcome. Returns false and changes nothing for an older save.
+    @discardableResult public mutating func finishSave(_ ticket: Ticket, succeeded: Bool) -> Bool {
+        let feature = ticket.feature
+        guard saving[feature] == ticket else { return false }
+        saving[feature] = nil
+        problems[feature] = succeeded ? nil : .saveFailed
+        return true
+    }
+
+    private mutating func next(_ feature: TranslationFeature) -> Ticket {
+        serial &+= 1
+        return Ticket(feature: feature, serial: serial)
+    }
+}
+
+/// Operations that one page instance (in one window) starts on state shared by every window. At most one operation per
+/// key runs at a time; only the page that started it may cancel it, and only the current operation may apply a result.
+public struct OwnedOperations<Key: Hashable & Sendable>: Sendable {
+    public struct Ticket: Sendable, Hashable {
+        public let key: Key
+        public let owner: UUID
+        let serial: UInt64
+    }
+    private var running: [Key: Ticket] = [:]
+    private var serial: UInt64 = 0
+    public init() {}
+
+    public func isRunning(_ key: Key) -> Bool { running[key] != nil }
+    public func owner(of key: Key) -> UUID? { running[key]?.owner }
+    public func isCurrent(_ ticket: Ticket) -> Bool { running[ticket.key] == ticket }
+    public func tickets(ownedBy owner: UUID) -> [Ticket] { running.values.filter { $0.owner == owner } }
+
+    /// Nil while an operation with this key runs, whoever started it.
+    public mutating func begin(_ key: Key, owner: UUID) -> Ticket? {
+        guard running[key] == nil else { return nil }
+        serial &+= 1
+        let ticket = Ticket(key: key, owner: owner, serial: serial)
+        running[key] = ticket
+        return ticket
+    }
+    /// Returns false and changes nothing for a ticket that is no longer current.
+    @discardableResult public mutating func finish(_ ticket: Ticket) -> Bool {
+        guard running[ticket.key] == ticket else { return false }
+        running[ticket.key] = nil
+        return true
+    }
+}
+
+/// The editable screenshot text and the loaded image it belongs to. A recognition result replaces the text only when it
+/// comes from the image shown now; an empty result never clears existing text; and text the user edited is never
+/// replaced silently: the result waits until the user replaces or keeps. The text replaced last can be restored.
+public struct ScreenshotTextDraft: Sendable, Equatable {
+    public enum Outcome: Sendable, Equatable {
+        /// The result is now the text.
+        case applied
+        /// Nothing was recognised; the existing text stays.
+        case keptExisting
+        /// The text has manual edits: the result is `pendingRecognition` until the user chooses.
+        case needsConfirmation
+        /// Recognised from an image that is no longer shown; dropped.
+        case staleImage
+    }
+    private struct Version: Sendable, Equatable {
+        var text: String
+        /// Revision of the image the text was recognised from or confirmed for.
+        var image: UInt64
+        /// The recognition output this text started as; nil for typed text.
+        var recognized: String?
+    }
+
+    private var current = Version(text: "", image: 0, recognized: nil)
+    private var previous: Version?
+    /// Revision of the image shown now; 0 before any image is loaded.
+    public private(set) var image: UInt64 = 0
+    /// A result waiting for the user's choice because the text has manual edits.
+    public private(set) var pendingRecognition: String?
+    public init() {}
+
+    public var text: String { current.text }
+    /// Non-empty text that differs from what recognition produced (typed or edited by the user).
+    public var hasManualEdits: Bool { !Self.isBlank(current.text) && current.text != current.recognized }
+    /// The text was not recognised from (or confirmed for) the image shown now, e.g. recognition of a newly picked image
+    /// failed or was cancelled. Translating it needs a new recognition or the user's confirmation.
+    public var isFromAnotherImage: Bool { image != 0 && !Self.isBlank(current.text) && current.image != image }
+    public var canRestorePrevious: Bool { previous != nil }
+
+    /// A user edit. Text typed into an empty field belongs to the image shown now; clearing the text detaches it from
+    /// any earlier recognition.
+    public mutating func edit(_ text: String) {
+        guard text != current.text else { return }
+        let wasBlank = Self.isBlank(current.text)
+        current.text = text
+        if wasBlank || Self.isBlank(text) { current.image = image }
+        if Self.isBlank(text) { current.recognized = nil }
+    }
+    /// A new image was loaded. The text stays (now marked as from another image) and a pending result is dropped.
+    public mutating func imageChanged() {
+        image &+= 1
+        pendingRecognition = nil
+    }
+    /// The user confirmed that the text is meant for the image shown now.
+    public mutating func confirmForCurrentImage() { current.image = image }
+
+    /// Applies the result of recognising image revision `recognizedImage` (captured when recognition started).
+    public mutating func recognized(_ text: String, image recognizedImage: UInt64) -> Outcome {
+        guard recognizedImage == image else { return .staleImage }
+        pendingRecognition = nil
+        if Self.isBlank(text), !Self.isBlank(current.text) { return .keptExisting }
+        if hasManualEdits, text != current.text {
+            pendingRecognition = text
+            return .needsConfirmation
+        }
+        replace(with: Version(text: text, image: recognizedImage, recognized: text))
+        return .applied
+    }
+    /// Replaces the edited text with the pending result; the edited text can be restored afterwards.
+    @discardableResult public mutating func acceptPendingRecognition() -> Bool {
+        guard let text = pendingRecognition else { return false }
+        pendingRecognition = nil
+        replace(with: Version(text: text, image: image, recognized: text))
+        return true
+    }
+    /// Drops the pending result and keeps the edited text for the image shown now.
+    public mutating func keepEditedText() {
+        guard pendingRecognition != nil else { return }
+        pendingRecognition = nil
+        current.image = image
+    }
+    /// Swaps the text with the version it replaced (calling it again swaps back).
+    public mutating func restorePrevious() {
+        guard let restored = previous else { return }
+        previous = current
+        current = restored
+        pendingRecognition = nil
+    }
+
+    private mutating func replace(with version: Version) {
+        if !Self.isBlank(current.text), current.text != version.text { previous = current }
+        current = version
+    }
+    private static func isBlank(_ text: String) -> Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}

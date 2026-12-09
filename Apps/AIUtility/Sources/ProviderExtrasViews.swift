@@ -23,8 +23,17 @@ extension ReasoningEffort {
     @State private var saved: (effort: ReasoningEffort, budget: Int)?
     @State private var message: String?
     @State private var failed = false
+    /// The provider/model this card is showing now, updated synchronously when the parent passes another one. A read or
+    /// save checks it after every await, so its result lands only on its own provider/model.
+    @State private var activeKey: String?
+    /// The provider/model whose saved values the controls hold; nil while (re)loading, which keeps the controls off.
+    @State private var loadedKey: String?
+    /// The provider/model being saved; its controls stay off until the save ends.
+    @State private var savingKey: String?
 
     private var capabilities: ReasoningCapabilities { ReasoningCapabilities.forModel(model, provider: provider) }
+    private var key: String { "\(provider.rawValue)/\(model)" }
+    private var controlsDisabled: Bool { loadedKey != key || savingKey == key }
 
     var body: some View {
         UtilityCard {
@@ -38,6 +47,7 @@ extension ReasoningEffort {
                 Picker("推理强度", selection: $effort) {
                     ForEach(capabilities.efforts, id: \.self) { Text($0.title).tag($0) }
                 }
+                .disabled(controlsDisabled)
             } else {
                 Text("这个模型只确认支持「自动」，不会发送推理参数；仍可调整总输出上限。")
                     .font(.subheadline).foregroundStyle(UtilityTheme.inkSecondary)
@@ -46,6 +56,7 @@ extension ReasoningEffort {
                     // Separate steps up and down so 4096 is not a cliff: 256 below it, 4096 above it.
                     Stepper("总输出上限 \(budget) tokens", onIncrement: { budget = Self.step(budget, up: true) },
                             onDecrement: { budget = Self.step(budget, up: false) })
+                        .disabled(controlsDisabled)
                     Text("思考过程和译文共用这个上限；切换强度不会自动加大，避免悄悄多花钱。建议值约 \(capabilities.suggestedTotalOutputTokens)，仅供参考。")
                         .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
                     Text("每次翻译都会按这个上限预留会话额度：本次会话共 \(AppModel.sessionOutputTokens) tokens，按当前上限最多约可翻译 \(min(AppModel.sessionAttempts, AppModel.sessionOutputTokens / max(budget, 1))) 次（Key 检测、模型目录和自动重试也会占用），完全退出并重新打开 App 后重置。")
@@ -62,12 +73,16 @@ extension ReasoningEffort {
             }
             Button(effortChoices ? "保存推理设置" : "保存输出上限") { save() }
                 .buttonStyle(PrimaryActionStyle())
-                .disabled(saved.map { $0.effort == effort && $0.budget == budget } ?? false)
+                .disabled(controlsDisabled || (saved.map { $0.effort == effort && $0.budget == budget } ?? false))
+            if savingKey == key {
+                ProgressView()
+            }
             if let message {
                 Text(message).font(.caption).foregroundStyle(failed ? UtilityTheme.danger : UtilityTheme.inkSecondary)
             }
         }
-        .task(id: "\(provider.rawValue)/\(model)") { await load() }
+        .onChange(of: key, initial: true) { _, value in activeKey = value }
+        .task(id: key) { await load() }
     }
 
     /// 16…4096 moves in 256s (first step up from below 256 lands on 256), 4096…65536 in 4096s.
@@ -76,22 +91,41 @@ extension ReasoningEffort {
         return value > 4096 ? max(4096, value - 4096) : value > 256 ? max(256, value - 256) : 16
     }
 
+    /// Reads the settings of the provider/model this load started for. A result is dropped when the task was cancelled
+    /// (the card moved to another model) or the card shows another provider/model by the time it returns.
     private func load() async {
-        message = nil; failed = false
+        let provider = provider, model = model, key = key
+        activeKey = key; loadedKey = nil; saved = nil; message = nil; failed = false
         do {
             let value = try await app.services.preferences.reasoningSettings(provider: provider, model: model)
+            guard !Task.isCancelled, activeKey == key else { return }
             saved = (value.effort, value.totalOutputTokens); effort = value.effort; budget = value.totalOutputTokens
-        } catch { message = "推理设置读取失败。"; failed = true }
+            loadedKey = key
+        } catch {
+            guard !Task.isCancelled, activeKey == key else { return }
+            message = "推理设置读取失败。"; failed = true
+            loadedKey = key
+        }
     }
 
+    /// Saves the values shown for this provider/model. The outcome is shown only while the card still shows it.
     private func save() {
-        let effort = effort, budget = budget, provider = provider, model = model
+        let effort = effort, budget = budget, provider = provider, model = model, key = key
+        guard loadedKey == key, savingKey != key else { return }
+        savingKey = key; message = nil; failed = false
         Task {
+            let outcome: (message: String, failed: Bool)
             do {
                 try await app.services.preferences.saveReasoning(effort, provider: provider, model: model, totalOutputTokens: budget)
-                saved = (effort, budget)
-                message = "已保存。下次翻译开始生效。"; failed = false
-            } catch { message = "保存失败：这个模型不支持所选强度，或上限不在 16–65536 之间。"; failed = true }
+                outcome = ("已保存。下次翻译开始生效。", false)
+                if activeKey == key, loadedKey == key {
+                    saved = (effort, budget); self.effort = effort; self.budget = budget
+                }
+            } catch {
+                outcome = ("保存失败：这个模型不支持所选强度，或上限不在 16–65536 之间。", true)
+            }
+            if savingKey == key { savingKey = nil }
+            if activeKey == key { message = outcome.message; failed = outcome.failed }
         }
     }
 }

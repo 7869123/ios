@@ -15,62 +15,12 @@ extension TranslationFeature {
     var settingsTitle: String { self == .videoSubtitle ? "字幕翻译" : "截图翻译" }
 }
 
-/// Source and target pickers bound to the saved per-feature language preference. Changes are saved
-/// immediately; if saving fails the selection still applies to this session and the error is shown.
-@MainActor struct TranslationLanguagePickers: View {
-    @EnvironmentObject private var app: AppModel
-    let feature: TranslationFeature
-    @Binding var languages: TranslationLanguages
-    var disabled = false
-    @State private var loaded = false
-    @State private var error: String?
-
-    private var sources: [SourceLanguage] {
-        // Automatic detection is offered only when the engine really has a local detector.
-        SourceLanguage.allCases.filter { $0 != .automatic || app.services.translation.supportsAutomaticTextDetection }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("源语言", selection: $languages.source) {
-                ForEach(sources, id: \.self) { Text($0.title).tag($0) }
-            }
-            Picker("目标语言", selection: $languages.target) {
-                ForEach(SupportedLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            if languages.source.language == languages.target {
-                Text("源语言与目标语言相同时直接返回原文，不调用模型。")
-                    .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
-            }
-            if let error {
-                Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(UtilityTheme.danger)
-            }
-        }
-        .disabled(disabled || !loaded)
-        .task(id: feature) {
-            loaded = false
-            do { languages = try await app.services.preferences.languages(for: feature); error = nil }
-            catch { self.error = "语言设置读取失败，暂用默认值。" }
-            loaded = true
-        }
-        .onChange(of: languages) { _, value in
-            guard loaded else { return }
-            let feature = feature
-            Task {
-                do { try await app.services.preferences.saveLanguages(value, for: feature); error = nil }
-                catch { self.error = "语言设置保存失败，本次仍按所选语言翻译。" }
-            }
-        }
-    }
-}
-
 /// Settings → 翻译提示词与语言: one editable prompt and one language pair per feature.
 /// Prompt drafts are kept per feature (switching does not drop an unsaved edit); load/save/restore results land only in
 /// the feature that started them, and the feature picker is locked while a save or restore runs.
 @MainActor struct TranslationSettingsView: View {
     @EnvironmentObject private var app: AppModel
     @State private var feature = TranslationFeature.discordScreenshot
-    @State private var languages = TranslationLanguages()
     @State private var editor = TranslationPromptEditor()
     @State private var status: PromptStatus?
 
@@ -97,7 +47,8 @@ extension TranslationFeature {
             }
             UtilityCard {
                 Text("语言").font(.headline)
-                TranslationLanguagePickers(feature: feature, languages: $languages)
+                // The same pair every translation page shows and OCR uses (AppModel.languageSelections).
+                SharedLanguagePickers(feature: feature)
                 Text("支持简体中文、English、日本語、한국어互译。这里的选择与翻译页面里的是同一份设置。")
                     .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
             }

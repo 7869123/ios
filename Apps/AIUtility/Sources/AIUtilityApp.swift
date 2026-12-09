@@ -99,13 +99,22 @@ extension AIUtilityApp {
     nonisolated static let sessionOutputTokens = 524_288
     let services = AIUtilityServices(maxAttempts: AppModel.sessionAttempts,
                                      maxReservedOutputTokens: AppModel.sessionOutputTokens)
-    @Published var screenshotDraft = ""
+    /// Screenshot text with the image it belongs to and any recognition result waiting for the user (see ScreenshotView).
+    @Published var screenshotText = ScreenshotTextDraft()
     @Published var subtitleDraft = ""
     /// Page state that must survive a page being rebuilt (sidebar switch, size-class change).
     @Published var screenshot = LoadedScreenshot()
     @Published var translationOutput: [TranslationFeature: String] = [:]
     /// Source text of each shown translation and how the latest attempt ended (see TranslationPanel).
     @Published var translationOutputState: [TranslationFeature: TranslationOutputState] = [:]
+    /// The one language pair per feature that every window's pickers show and both OCR and translation use.
+    @Published private(set) var languageSelections = TranslationLanguageSelections()
+    private var languageReads: [TranslationFeature: Task<Void, Never>] = [:]
+    private var languageSaves: [TranslationFeature: Task<Void, Never>] = [:]
+    /// OCR and translation runs. Drafts and results are shared by all windows, so a run is too: one at a time per
+    /// operation, cancelled only by the page that started it, and its result applied only while it is current.
+    @Published private(set) var operations = OwnedOperations<TranslationOperation>()
+    private var operationTasks: [TranslationOperation: Task<Void, Never>] = [:]
     /// Per-provider Key status, refreshed on every cold start (see KeyHealth.swift).
     @Published var keyStatus: [ProviderID: KeyStatus] = [:]
     /// Per-provider configuration version for Key checks; stale results are dropped (see KeyHealth.swift).
@@ -173,6 +182,82 @@ struct LoadedScreenshot {
     var photo: PhotosPickerItem?
     var data: Data?
     var preview: UIImage?
+    /// Latest recognition status, shown in every window; nil shows the introduction.
+    var status: String?
+}
+
+/// Translation-page operations that share state across windows.
+enum TranslationOperation: Hashable, Sendable {
+    case recognition
+    case translation(TranslationFeature)
+}
+typealias TranslationOperationTicket = OwnedOperations<TranslationOperation>.Ticket
+
+extension AppModel {
+    // MARK: Operations (see `operations`)
+
+    /// Nil while this operation already runs, in this or another window.
+    func beginOperation(_ key: TranslationOperation, owner: UUID) -> TranslationOperationTicket? {
+        operations.begin(key, owner: owner)
+    }
+    /// Registers the task running `ticket`, so its owner can cancel it.
+    func attach(_ task: Task<Void, Never>, to ticket: TranslationOperationTicket) {
+        guard operations.isCurrent(ticket) else { return }
+        operationTasks[ticket.key] = task
+    }
+    /// Called by the task itself when it ends, whatever the outcome.
+    func finishOperation(_ ticket: TranslationOperationTicket) {
+        if operations.finish(ticket) { operationTasks[ticket.key] = nil }
+    }
+    func isRunning(_ key: TranslationOperation) -> Bool { operations.isRunning(key) }
+    func isCurrent(_ ticket: TranslationOperationTicket) -> Bool { operations.isCurrent(ticket) }
+    func isOwned(_ key: TranslationOperation, by owner: UUID) -> Bool { operations.owner(of: key) == owner }
+    /// Cancels the operation only when `owner` started it; another window's run is left alone.
+    func cancelOperation(_ key: TranslationOperation, owner: UUID) {
+        guard isOwned(key, by: owner) else { return }
+        operationTasks[key]?.cancel()
+    }
+    /// A page disappearing cancels what it started, nothing else.
+    func cancelOperations(ownedBy owner: UUID) {
+        for ticket in operations.tickets(ownedBy: owner) { operationTasks[ticket.key]?.cancel() }
+    }
+
+    // MARK: Languages (see `languageSelections`)
+
+    /// (Re)reads the saved pair for `feature`; waits for a read already running. Skipped while a newer selection is
+    /// being saved. A read that returns after the user picked a pair is dropped.
+    func refreshLanguages(_ feature: TranslationFeature) async {
+        if let running = languageReads[feature] { await running.value; return }
+        guard let ticket = languageSelections.beginLoad(feature) else { return }
+        let preferences = services.preferences
+        let read = Task { [weak self] in
+            let value = try? await preferences.languages(for: feature)
+            guard let self else { return }
+            self.languageSelections.finishLoad(ticket, value: value)
+            self.languageReads[feature] = nil
+        }
+        languageReads[feature] = read
+        await read.value
+    }
+    /// The pair the pickers show, loading it first when no page has loaded it yet.
+    func loadedLanguages(for feature: TranslationFeature) async -> TranslationLanguages {
+        if let value = languageSelections.languages(for: feature) { return value }
+        await refreshLanguages(feature)
+        return languageSelections.languages(for: feature) ?? TranslationLanguages()
+    }
+    /// A user choice: used at once by OCR and translation, then saved. Saves of one feature reach the disk in
+    /// selection order, and an older one is skipped when a newer selection exists.
+    func selectLanguages(_ value: TranslationLanguages, for feature: TranslationFeature) {
+        guard let ticket = languageSelections.select(value, for: feature) else { return }
+        let previous = languageSaves[feature]
+        let preferences = services.preferences
+        languageSaves[feature] = Task { [weak self] in
+            await previous?.value
+            guard let self, self.languageSelections.isLatestSave(ticket) else { return }
+            let saved = (try? await preferences.saveLanguages(value, for: feature)) != nil
+            self.languageSelections.finishSave(ticket, succeeded: saved)
+        }
+    }
 }
 
 /// App-side copy of a low-balance event, kept in UserDefaults until the user dismisses it.

@@ -8,6 +8,8 @@ import AIUtilityAppleServices
 @MainActor struct ScreenshotView: View {
     @EnvironmentObject private var app: AppModel
     @State private var photo: PhotosPickerItem?
+    /// This page instance. Recognition state is shared by all windows; only the page that started a run cancels it.
+    @State private var pageID = UUID()
     /// The loaded screenshot lives in AppModel, so it survives the page being rebuilt (iPad sidebar switches,
     /// Split View width changes). `loadedPhoto` keeps a restarted `.task(id:)` from re-running OCR over edited text.
     private var loadedPhoto: PhotosPickerItem? {
@@ -19,14 +21,19 @@ import AIUtilityAppleServices
     private var preview: UIImage? {
         get { app.screenshot.preview } nonmutating set { app.screenshot.preview = newValue }
     }
+    private var ocrStatus: String {
+        get { app.screenshot.status ?? "选择截图后在设备本地识别，可框选只识别一部分，识别结果可编辑。识别语言跟随下方的源语言。" }
+        nonmutating set { app.screenshot.status = newValue }
+    }
     /// Selection in the displayed image, normalised 0…1 with a top-left origin.
     @State private var region = CGRect(x: 0.05, y: 0.05, width: 0.9, height: 0.9)
     @State private var useRegion = false
-    @State private var recognizing = false
-    @State private var translating = false
-    @State private var operation: Task<Void, Never>?
-    @State private var ocrStatus = "选择截图后在设备本地识别，可框选只识别一部分，识别结果可编辑。识别语言跟随下方的源语言。"
-    @State private var source: SourceLanguage?
+    private var recognizing: Bool { app.isRunning(.recognition) }
+    private var translating: Bool { app.isRunning(.translation(.discordScreenshot)) }
+    /// Edits go through the draft, which tracks manual changes and which image the text belongs to.
+    private var draftText: Binding<String> {
+        Binding(get: { app.screenshotText.text }, set: { app.screenshotText.edit($0) })
+    }
     var body: some View {
         WorkspacePage {
             PageHeader(title: "读懂每一张截图", subtitle: "Discord 对话与图片文字 · 本地 OCR")
@@ -49,13 +56,20 @@ import AIUtilityAppleServices
                             .buttonStyle(PrimaryActionStyle()).disabled(recognizing || translating)
                         if recognizing {
                             ProgressView()
-                            Button("取消", role: .cancel) { cancel() }
+                            if app.isOwned(.recognition, by: pageID) {
+                                Button("取消", role: .cancel) { app.cancelOperation(.recognition, owner: pageID) }
+                            } else {
+                                Text("另一个窗口正在识别").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                            }
                         }
                     }
                 }
                 Text(ocrStatus).font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                draftNotices
             }
-            TranslationPanel(feature: .discordScreenshot, input: $app.screenshotDraft, translating: $translating, inputLocked: recognizing)
+            TranslationPanel(feature: .discordScreenshot, input: draftText,
+                             inputLocked: recognizing || app.screenshotText.pendingRecognition != nil,
+                             translationBlocked: app.screenshotText.isFromAnotherImage)
         }
         .task(id: photo) {
             guard let photo, photo != loadedPhoto else { return }
@@ -65,12 +79,14 @@ import AIUtilityAppleServices
                 }
                 try Task.checkCancellation()
                 imageData = data; preview = image; loadedPhoto = photo
+                // The text on screen now belongs to the previous image until it is re-recognised or confirmed.
+                app.screenshotText.imageChanged()
                 region = CGRect(x: 0.05, y: 0.05, width: 0.9, height: 0.9)
                 ocrStatus = "已载入截图，正在本机识别文字…"
                 recognize()
             } catch { if !Task.isCancelled { ocrStatus = "截图无法读取。" } }
         }
-        .onDisappear { cancel() }
+        .onDisappear { app.cancelOperations(ownedBy: pageID) }
         #if DEBUG
         .onAppear {
             // Review screenshots only: show the selection box on a bundled image (no recognition run).
@@ -81,6 +97,40 @@ import AIUtilityAppleServices
             }
         }
         #endif
+    }
+
+    /// A recognition result waiting for the user's choice, text that belongs to another image, and the way back to the
+    /// text a recognition replaced. Nothing here sends anything.
+    @ViewBuilder private var draftNotices: some View {
+        let draft = app.screenshotText
+        if let pending = draft.pendingRecognition {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("新的识别结果与你修改过的文字不同，没有自动替换。", systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(UtilityTheme.ink)
+                Text(pending).font(.caption).lineLimit(4).foregroundStyle(UtilityTheme.inkSecondary)
+                HStack {
+                    Button("替换为识别结果") { app.screenshotText.acceptPendingRecognition() }.buttonStyle(.bordered)
+                    Button("保留我的修改") { app.screenshotText.keepEditedText() }.buttonStyle(.bordered)
+                }
+                Text("替换后仍可点「恢复上一版文字」找回修改过的文字。").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+            }
+        } else if draft.isFromAnotherImage {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("下方文字不是从当前这张截图识别的（可能来自上一张截图，或这张图的识别失败、已取消）。重新识别，或确认后才能翻译。",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote).foregroundStyle(UtilityTheme.ink)
+                HStack {
+                    Button("重新识别") { recognize() }.buttonStyle(.bordered)
+                        .disabled(recognizing || translating || imageData == nil)
+                    Button("仍使用这段文字") { app.screenshotText.confirmForCurrentImage() }.buttonStyle(.bordered)
+                        .disabled(recognizing || translating)
+                }
+            }
+        }
+        if draft.canRestorePrevious {
+            Button("恢复上一版文字", systemImage: "arrow.uturn.backward") { app.screenshotText.restorePrevious() }
+                .font(.caption).disabled(recognizing || translating)
+        }
     }
 
     /// Local OCR failures in words that fit an on-device step (the shared texts describe provider requests).
@@ -99,12 +149,20 @@ import AIUtilityAppleServices
 
     private func recognize() {
         guard let data = imageData else { return }
+        guard !translating else { ocrStatus = "正在翻译，结束后再点「识别」。"; return }
+        guard let ticket = app.beginOperation(.recognition, owner: pageID) else {
+            ocrStatus = "另一个窗口正在识别，结束后再点「识别」。"; return
+        }
         let box = useRegion ? region : nil
-        recognizing = true
-        operation = Task {
-            defer { recognizing = false; operation = nil }
+        // The result applies only to this image: a newer image makes it stale (see ScreenshotTextDraft).
+        let image = app.screenshotText.image
+        let task = Task {
+            defer { app.finishOperation(ticket) }
+            var source: SourceLanguage?
             do {
-                let languages = (try? await app.services.preferences.languages(for: .discordScreenshot)) ?? TranslationLanguages()
+                // The same loaded pair the pickers show and the translation uses, not a separate read from disk.
+                let languages = await app.loadedLanguages(for: .discordScreenshot)
+                try Task.checkCancellation()
                 // Vision uses a bottom-left origin on the orientation-corrected image.
                 let ocrRegion = try box.map {
                     try OCRRegion(x: max(0, $0.minX), y: max(0, 1 - $0.maxY), width: min($0.width, 1 - max(0, $0.minX)),
@@ -118,27 +176,35 @@ import AIUtilityAppleServices
                 if shrunk {
                     ocrStatus = "图片超过 32 MB，正在缩小后识别…"
                     guard let copy = await Task.detached(priority: .userInitiated, operation: { recognitionCopy(data) }).value else {
-                        if !Task.isCancelled { ocrStatus = "这张图超过 32 MB，缩小后仍无法在本机识别。" }; return
+                        if !Task.isCancelled, image == app.screenshotText.image { ocrStatus = "这张图超过 32 MB，缩小后仍无法在本机识别。" }
+                        return
                     }
                     try Task.checkCancellation()
                     input = copy
                 }
                 let draft = try await app.services.screenshots.recognize(imageData: input, source: languages.source, region: ocrRegion)
                 try Task.checkCancellation()
-                app.screenshotDraft = draft.text
+                guard app.isCurrent(ticket) else { return }
                 let seconds = Double(draft.recognitionDuration.components.attoseconds) / 1e18 + Double(draft.recognitionDuration.components.seconds)
                 let note = shrunk ? "（图片超过 32 MB，已缩小后识别）" : ""
-                ocrStatus = draft.lines.isEmpty ? "未识别到文字\(note)，可调整框选范围、换源语言或手动输入。"
-                    : "按「\(languages.source.title)」识别 \(draft.lines.count) 行，用时 \(String(format: "%.1f", seconds)) 秒\(note)。只有点击翻译才会发送文字。"
+                let summary = "按「\(languages.source.title)」识别 \(draft.lines.count) 行，用时 \(String(format: "%.1f", seconds)) 秒\(note)。"
+                switch app.screenshotText.recognized(draft.text, image: image) {
+                case .applied:
+                    ocrStatus = draft.lines.isEmpty ? "未识别到文字\(note)，可调整框选范围、换源语言或手动输入。"
+                        : summary + "只有点击翻译才会发送文字。"
+                case .keptExisting:
+                    ocrStatus = "未识别到文字\(note)，原有文字保持不变。可调整框选范围、换源语言或手动输入。"
+                case .needsConfirmation:
+                    ocrStatus = summary + "你修改过的文字没有被替换，请在下方选择。"
+                case .staleImage:
+                    break // A newer image is shown; its own recognition reports the status.
+                }
             } catch {
-                if !Task.isCancelled { ocrStatus = Self.ocrMessage(error, source: source) }
+                guard image == app.screenshotText.image else { return }
+                ocrStatus = Task.isCancelled ? "识别已取消。" : Self.ocrMessage(error, source: source)
             }
         }
-    }
-
-    private func cancel() {
-        operation?.cancel()
-        Task { await app.services.screenshots.cancel() }
+        app.attach(task, to: ticket)
     }
 }
 
@@ -206,7 +272,6 @@ import AIUtilityAppleServices
         var title: String { self == .paste ? "粘贴文本" : "实时字幕" }
     }
     @EnvironmentObject private var app: AppModel
-    @State private var translating = false
     @State private var mode = Mode.paste
     @State private var showLiveInfo = false
     var body: some View {
@@ -219,7 +284,7 @@ import AIUtilityAppleServices
             .frame(maxWidth: 360)
             switch mode {
             case .paste:
-                TranslationPanel(feature: .videoSubtitle, input: $app.subtitleDraft, translating: $translating)
+                TranslationPanel(feature: .videoSubtitle, input: $app.subtitleDraft)
             case .live:
                 UtilityCard {
                     HStack {
@@ -249,9 +314,16 @@ struct TranslationOutputState: Equatable {
     @EnvironmentObject private var app: AppModel
     let feature: TranslationFeature
     @Binding var input: String
-    @Binding var translating: Bool
     var inputLocked = false
-    @State private var languages = TranslationLanguages()
+    /// The text may not be sent as it is (the screenshot page explains why and how to resolve it).
+    var translationBlocked = false
+    /// This page instance. The run is shared by all windows; only the page that started it cancels it.
+    @State private var pageID = UUID()
+    private var operation: TranslationOperation { .translation(feature) }
+    private var translating: Bool { app.isRunning(operation) }
+    private var translatingElsewhere: Bool { translating && !app.isOwned(operation, by: pageID) }
+    /// The pair the pickers show; nil until loaded, and translation waits for it.
+    private var languages: TranslationLanguages? { app.languageSelections.languages(for: feature) }
     /// Kept in AppModel per feature so a rebuilt page still shows the last result.
     private var output: String {
         get { app.translationOutput[feature] ?? "" } nonmutating set { app.translationOutput[feature] = newValue }
@@ -277,7 +349,6 @@ struct TranslationOutputState: Equatable {
         return notes
     }
     @State private var status = "在设置中验证 Key 和模型后即可使用。"
-    @State private var operation: Task<Void, Never>?
     private var provider: Binding<ProviderID> {
         feature == .discordScreenshot ? $app.screenshotProvider : $app.subtitleProvider
     }
@@ -286,20 +357,24 @@ struct TranslationOutputState: Equatable {
             Picker("供应商", selection: provider) {
                 ForEach(ProviderID.allCases, id: \.self) { Text($0.title).tag($0) }
             }.disabled(translating)
-            TranslationLanguagePickers(feature: feature, languages: $languages, disabled: translating)
+            SharedLanguagePickers(feature: feature, disabled: translating)
             Text("原文").font(.headline)
             TextEditor(text: $input).frame(minHeight: 150, maxHeight: 250)
                 .scrollContentBackground(.hidden).utilityField()
                 .accessibilityLabel("待翻译文字").disabled(translating || inputLocked)
             HStack {
                 Button("翻译") { translate() }.buttonStyle(PrimaryActionStyle())
-                    .disabled(translating || inputLocked || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(translating || inputLocked || translationBlocked || languages == nil
+                              || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if translating {
                     ProgressView()
-                    Button("取消", role: .cancel) { operation?.cancel() }
+                    if !translatingElsewhere {
+                        Button("取消", role: .cancel) { app.cancelOperation(operation, owner: pageID) }
+                    }
                 }
             }
-            Text(status).font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+            Text(translatingElsewhere ? "另一个窗口正在翻译这一项，完成后译文会同步显示在这里。" : status)
+                .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
             if !output.isEmpty {
                 Divider()
                 HStack {
@@ -316,7 +391,7 @@ struct TranslationOutputState: Equatable {
                     .opacity(notes.isEmpty ? 1 : 0.8)
             }
         }
-        .onDisappear { operation?.cancel() }
+        .onDisappear { app.cancelOperations(ownedBy: pageID) }
     }
     static func timeout(for provider: ProviderID, feature: TranslationFeature, services: AIUtilityServices) async -> TimeInterval {
         guard let model = try? await services.configurations.models(provider: provider)[feature],
@@ -335,12 +410,14 @@ struct TranslationOutputState: Equatable {
     }
 
     private func translate() {
-        let text = input, selected = languages, selectedProvider = provider.wrappedValue, feature = feature
-        translating = true
+        guard !translationBlocked, let selected = languages else { return }
+        let text = input, selectedProvider = provider.wrappedValue, feature = feature
+        // One run per feature across all windows; a second window waits for this one.
+        guard let ticket = app.beginOperation(operation, owner: pageID) else { return }
         // The previous translation stays until this one succeeds (see TranslationOutputState).
         status = "正在请求所选模型…"
-        operation = Task {
-            defer { translating = false; operation = nil }
+        let task = Task {
+            defer { app.finishOperation(ticket) }
             do {
                 // A larger saved output cap (and reasoning) takes longer: the fixed 30 s default would time out
                 // non-streaming requests that are still running and billed. Allow up to 180 s for large caps.
@@ -350,18 +427,80 @@ struct TranslationOutputState: Equatable {
                 let result = try await app.services.translation.translateMeasured(text, provider: selectedProvider,
                     feature: feature, languages: selected, timeout: timeout)
                 try Task.checkCancellation()
+                guard app.isCurrent(ticket) else { return }
                 output = result.text
                 outputState = TranslationOutputState(source: text, interruption: nil)
                 status = result.requestedAPI ? "已收到译文。" : "检测到原文已经是目标语言，没有调用模型，原样显示。"
             } catch {
                 status = Self.message(error)
                 // Keep the previous translation and mark it as not this attempt's result.
-                if !output.isEmpty, var state = outputState {
+                if app.isCurrent(ticket), !output.isEmpty, var state = outputState {
                     state.interruption = AIUtilityError.sanitized(error) == .cancelled ? .cancelled : .failed
                     outputState = state
                 }
             }
         }
+        app.attach(task, to: ticket)
+    }
+}
+
+/// Source and target pickers for the one language pair per feature kept in AppModel: every window and the settings
+/// page show the same pair, and OCR and translation both use it. A choice applies at once and is then saved; a read
+/// finishing late or for the other feature never replaces it. Disabled until the pair has loaded.
+@MainActor struct SharedLanguagePickers: View {
+    @EnvironmentObject private var app: AppModel
+    let feature: TranslationFeature
+    var disabled = false
+
+    private var languages: TranslationLanguages? { app.languageSelections.languages(for: feature) }
+    private var sources: [SourceLanguage] {
+        // Automatic detection is offered only when the engine really has a local detector.
+        SourceLanguage.allCases.filter { $0 != .automatic || app.services.translation.supportsAutomaticTextDetection }
+    }
+    private var sourceBinding: Binding<SourceLanguage> {
+        let feature = feature
+        return Binding(get: { app.languageSelections.languages(for: feature)?.source ?? TranslationLanguages().source },
+                       set: { value in
+                           guard var pair = app.languageSelections.languages(for: feature) else { return }
+                           pair.source = value
+                           app.selectLanguages(pair, for: feature)
+                       })
+    }
+    private var targetBinding: Binding<SupportedLanguage> {
+        let feature = feature
+        return Binding(get: { app.languageSelections.languages(for: feature)?.target ?? TranslationLanguages().target },
+                       set: { value in
+                           guard var pair = app.languageSelections.languages(for: feature) else { return }
+                           pair.target = value
+                           app.selectLanguages(pair, for: feature)
+                       })
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("源语言", selection: sourceBinding) {
+                ForEach(sources, id: \.self) { Text($0.title).tag($0) }
+            }
+            Picker("目标语言", selection: targetBinding) {
+                ForEach(SupportedLanguage.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            if let languages, languages.source.language == languages.target {
+                Text("源语言与目标语言相同时直接返回原文，不调用模型。")
+                    .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+            }
+            switch app.languageSelections.problem(for: feature) {
+            case .loadFailed?:
+                Label("语言设置读取失败，暂用默认值。", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(UtilityTheme.danger)
+            case .saveFailed?:
+                Label("语言设置保存失败，本次运行中识别和翻译仍按所选语言进行。", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(UtilityTheme.danger)
+            case nil:
+                EmptyView()
+            }
+        }
+        .disabled(disabled || languages == nil)
+        .task(id: feature) { await app.refreshLanguages(feature) }
     }
 }
 
