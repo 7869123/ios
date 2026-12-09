@@ -1,5 +1,27 @@
 # AIUtility 开发状态
 
+## 最新（Claude，2026-12-09）：Astra 整仓复核（main `4b04a11`）第一、二批修正，尚未编译
+
+所有者转来 Astra 对 main `4b04a11` 的整仓只读复核，选择第一批（6 项 P1）和第二批（数据完整性 P2）一起修；信通院明文 HTTP 备用服务器选方案 b（保留，但只连公网 IP 节点）。每组先由实现代理修改，再由独立代理复核编译与行为（复核中补的修正已并入），本机没有 Swift，**全部尚未经过 CI 编译和测试**，真机均未验证。按所有者要求本轮不跑 CI、不合并 main。
+
+| 组 | 复核项 | 提交 | 说明见 |
+|---|---|---|---|
+| 泄漏检测 | N02、App #11 | `4898914` | NETWORK_TOOLS.md |
+| 翻译提示词与脱敏 | App P1-02、#12、#5（提示词） | `3e8f4a4`、`2f03b84` | TRANSLATION_CLAUDE_HANDOFF.md |
+| 信通院测速 | N01、N03（方案 b） | `77e251d` | NETWORK_TOOLS.md |
+| 实时字幕分段 | App #13、#14、P3-08 | `58492b9` | TRANSLATION_CLAUDE_HANDOFF.md |
+| 反向搜图 / SauceNAO Key | App P1-01、#9 | `1fe651c` | 提交说明（App 内部） |
+| 批量下载 | Media P1-01、P2-01～P2-07、App #10 | `d74af5a` | MEDIA_INTERFACES.md |
+| 录屏 PoC | P01～P06 | `82c99d5` | IOS_POC.md |
+| 截图文字、多窗口、语言、推理设置 | App #1～#4、#5（推理） | `552da6d` | TRANSLATION_CLAUDE_HANDOFF.md |
+| DeepSeek 余额 | App #6～#8 | `c4318e1` | TRANSLATION_CLAUDE_HANDOFF.md |
+
+- 公开接口变化较多（Network：`WebRTCGathering.Gap`、`WebRTCCandidateCollector`、`ByteBudget`、`IPLiteral`、`NetworkToolError.untrustedNode`、`CAICTTransport.stream(budget:)`；Core：`TranslationEngine.savePrompt`、`TranslationPromptEditor`、`ScreenshotTextDraft`、`OwnedOperations`、`TranslationLanguageSelections`、`KeyRecheckBackoff`、`DeepSeekBalanceMonitor.snapshot()` 改 async 等；Media：`retainedFiles`、`ownershipConflicts`、`OwnedDownload`、`ownedDownloads()`；PoC：`SubtitlePiPProbe.prepare/stop` 改 async、`CaptureSessionStatus`），逐项写在各提交说明和对应文档里。
+- 新增测试文件：`PromptPrivacyTests`、`SubtitleBoundaryTests`、`TranslationPageStateTests`、`DeepSeekBalanceAccountTests`、`CAICTSafetyTests`、`VersionedPartsTests`、`OwnershipTests`、`ReleaseDeadlineTests`、`SpeechSessionTests`，另有 `LeakAnalysisTests`、`CAICTTests` 新用例；原有测试未删除或放宽（信通院假节点地址从文档地址段换成公共 DNS 地址，因为新策略会拒绝文档地址段）。
+- 真机清单补到 537 项（5.24～5.28、6.x 三项、7.44～7.47、9.74～9.78、11.19～11.21、12.45～12.47、13.42～13.44、15.26～15.29）。
+- 已知留存：字幕「已发布的最后一个词被换掉又改回」时偶尔重发一个词（为不丢字而保留）；去重身份不含资源版本；PiP 停止超时后不自动收尾；翻译正文脱敏范围变大，占位符被模型改坏而整次失败的概率可能略升。
+- 下一步：所有者同意后跑 build_apple + build_poc（Linux、macOS、App、PoC SDK），按真实日志集中修复；合并 main 需所有者另行授权。
+
 ## 最新（Claude，2026-12-06）：复核 f5e7779 / 91ad6ea 的修正，build_apple 通过并合并 main
 
 - 验证：[Actions 47629649399](https://github.com/7869123/ios/actions/runs/47629649399)（源 `1208a5a`，build_apple）core-linux、apple、app（编译、Release 归档、未签名 IPA）全部通过；这次没有重新截图。
