@@ -13,6 +13,9 @@ import AIUtilityMediaApple
     @Published var lastError: MediaError?
     /// Non-error feedback for the last action (already queued or downloaded, re-paste needed, files kept).
     @Published var notice: String?
+    /// Downloads whose record is no longer in the history but which still own files (for example cleared by an
+    /// older version without keeping file owners); listed so their files can still be exported or deleted.
+    @Published private(set) var unlisted: [OwnedDownload] = []
     private var manager: DownloadManager?
     private var listener: Task<Void, Never>?
     private var starting = false
@@ -33,9 +36,16 @@ import AIUtilityMediaApple
                     self?.holdBackgroundTime(active: snapshot.activeID != nil)
                 }
             }
+            await refreshUnlisted()
         } catch {
             startupError = error
         }
+    }
+
+    /// Rows only leave the history through deletion or clearing, so this is refreshed after those actions.
+    private func refreshUnlisted() async {
+        guard let manager else { return }
+        unlisted = ((try? await manager.ownedDownloads()) ?? []).filter { !$0.listed }
     }
 
     /// Downloads use foreground sessions. While one runs, ask iOS for the usual extra time after the app moves to
@@ -122,6 +132,7 @@ import AIUtilityMediaApple
             let result = try await manager.deleteFiles(for: id)
             if !result.fullyDeleted { notice = "有 \(result.failed.count) 个文件没能删除，任务已保留在列表里。" }
         } catch { lastError = error }
+        await refreshUnlisted()
     }
 
     /// Clears failed, cancelled, interrupted and duplicate records. Tasks that own downloaded files are either
@@ -135,7 +146,8 @@ import AIUtilityMediaApple
             // files answer notFound, which is expected here.
             for task in snapshot?.tasks ?? [] {
                 switch task.state {
-                case .completed, .deletionIncomplete, .failed, .cancelled, .interrupted:
+                // A duplicate row can own files of its own (an earlier download of that row).
+                case .completed, .deletionIncomplete, .failed, .cancelled, .interrupted, .duplicate:
                     do { undeleted += try await manager.deleteFiles(for: task.id).failed.count }
                     catch MediaError.notFound { continue }
                     catch { lastError = error; undeleted += 1 }
@@ -143,8 +155,9 @@ import AIUtilityMediaApple
                 }
             }
         }
-        do { try await manager.clearHistory(keepingFiles: true) } catch { lastError = error; return }
+        do { try await manager.clearHistory(keepingFiles: true) } catch { lastError = error; await refreshUnlisted(); return }
         if undeleted > 0 { notice = "有文件没能删除，对应任务已保留在列表里。" }
+        await refreshUnlisted()
     }
 
     func fileURL(_ file: DownloadedFile) async -> URL? {
@@ -152,20 +165,21 @@ import AIUtilityMediaApple
         do { return try await manager.fileURL(for: file) } catch { lastError = error; return nil }
     }
 
-    /// All files of a task for one share sheet, or nil with an explanation when any of them is unusable.
+    /// The usable files of a group for one share sheet. Each file is checked on its own: missing files and files
+    /// that fail the check are skipped and counted in `notice`, the others are shared; nil only when none is usable.
     /// Stored files are named by UUID; the shared copies carry the task title, so they are recognisable in Files.
+    /// Numbers follow the files' position in the group, so a skipped file leaves a gap rather than renumbering.
     func exportURLs(_ files: [DownloadedFile], title: String) async -> [URL]? {
+        guard let manager else { return nil }
         lastError = nil; notice = nil
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("AIUtilityExports", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let base = Self.fileName(title)
         var urls: [URL] = []
+        var skipped = 0
         for (index, file) in files.enumerated() {
-            guard let url = await fileURL(file) else {
-                notice = "有文件已不存在或校验失败。把原链接重新粘贴到上方点「加入队列」，可以重新下载这个任务。"
-                return nil
-            }
+            guard let url = try? await manager.fileURL(for: file) else { skipped += 1; continue }
             let ext = url.pathExtension
             let name = (files.count > 1 ? "\(base) \(index + 1)" : base) + (ext.isEmpty ? "" : "." + ext)
             let named = folder.appendingPathComponent(name)
@@ -173,6 +187,14 @@ import AIUtilityMediaApple
             if (try? FileManager.default.linkItem(at: url, to: named)) != nil || (try? FileManager.default.copyItem(at: url, to: named)) != nil {
                 urls.append(named)
             } else { urls.append(url) }
+        }
+        guard !urls.isEmpty else {
+            notice = (files.count > 1 ? "这些文件都已不存在或校验失败。" : "文件已不存在或校验失败。")
+                + "把原链接重新粘贴到上方点「加入队列」，可以重新下载这个任务。"
+            return nil
+        }
+        if skipped > 0 {
+            notice = "已跳过 \(skipped) 个已不存在或校验失败的文件，其余 \(urls.count) 个照常导出。把原链接重新粘贴到上方点「加入队列」，可以重新下载缺少的文件。"
         }
         return urls
     }

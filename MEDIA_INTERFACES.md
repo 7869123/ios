@@ -265,6 +265,7 @@ public actor DownloadManager {
     public func clearHistory(keepingFiles: Bool = false) async throws(MediaError)
     public func deleteFiles(for id: DownloadID) async throws(MediaError) -> DeleteResult
     public func fileURL(for file: DownloadedFile) async throws(MediaError) -> URL
+    public func ownedDownloads() async -> [OwnedDownload]   // 2026-12-09
     public func shutdown() async throws(MediaError)
 }
 ```
@@ -292,6 +293,20 @@ DownloadConfiguration 指定受验证的沙盒根、有限 DownloadPolicy、真�
 | deleteFiles | 只删除指定任务已提交且由模块拥有的输出及相应记录；排队/活动/取消清理/提交中的任务返回 invalidState。返回每文件真实结果，不能把部分失败报告为全部删除；详见下节 |
 | fileURL | 校验文件仍存在、相对路径未穿越且位于授权沙盒；丢失为 outputMissing；不能返回站点文件名拼成的任意 URL |
 | shutdown | 不再接收新任务，取消/等待清理，持久化队列并关闭订阅；清理失败须返回错误，不宣布已关闭 |
+
+### 文件归属、版本与恢复（2026-12-09，Astra 复核 Media P1-01、P2-01～P2-07、App #10）
+
+- **分项版本**：`StoredPart` 新增可选 `version`，是资源版本的摘要（去掉 fragment 的规范化地址、变体 id / 种类 / 扩展名、站点给出的宽高和大小；Ugoira 再加帧列表和是否保留 ZIP），清单里只存摘要、不存链接。重试时只有分项键、版本都一致且文件完好才沿用；作品重排、替换、中间删页时对应分项重新下载，新增页只下新页。带变动签名的地址（B 站、签名直链）版本永远对不上，会重新下载（单分项任务，偏安全）。旧清单的分项没有版本，加载正常，重试时重新下载；旧文件仍归该任务，可导出、可删除。`schemaVersion` 仍为 1。
+- **早先保存的文件**：`DownloadSnapshot.retainedFiles` / `DownloadRecord.retainedFiles: [DownloadedFile]?` 列出任务拥有、但不在当前结果里的文件；App 每行显示「另有 N 个早先保存的文件」，可导出，行上没有其他删除入口时也可删除。
+- **重复任务**：拥有文件的任务不会被降级为 `.duplicate`；删除原任务时保留仍拥有文件的重复行；原任务已不存在或处于归属冲突的重复行，入队时跳过，同一链接只新建一个任务。
+- **旧任务文件清单**：每次启动重新核对 `legacyFiles`（仍归该任务、文件存在且身份一致），失效的剔除。
+- **启动恢复**：`reconcileDeletions` 不再抛错，无法确认的文件保留、任务标为删除未完成；journal 回滚按文件隔离，无法确认身份的文件原样留在磁盘；暂存目录清理失败不阻断启动。只有清单读不出或写不进时初始化才失败。
+- **删除确认**：App 删除前弹确认框，写明实际删除的全部 N 个文件、其中 M 个是早先保存的文件，并提示可先导出（采用「明确确认删除全部」，没有新增「只删当前结果」接口）。
+- **历史以外的文件**：`clearHistory` 默认语义不变；新增 `ownedDownloads() -> [OwnedDownload]`（id、files、listed），列出所有拥有文件的任务，已不在历史里的 `listed == false`。App 新增「历史记录以外的文件 · N 个」一行，可导出、删除，启动、删除、清空后刷新。
+- **归属一致性**：`MediaManifest.ownershipConflicts()` 在任何会删文件的恢复步骤之前执行，检查归属键是 UUID、文件路径里的任务目录与归属键一致、同一文件（按路径或 ID）不被多个任务声明、journal 属于本任务且不与已提交文件重叠、状态 / 分项 / `legacyFiles` 里的文件都在本任务归属内。有冲突的任务不回滚 journal，`deleteFiles` / `retry` 抛 `integrityMismatch`，不作为去重原件，文件仍可导出；`DownloadQueueSnapshot.ownershipConflicts: [DownloadID]` 报告冲突，App 显示红色提示。
+- **导出**：App 逐个文件调用 `fileURL`，失效文件跳过，其余照常导出，并提示跳过了几个；全部失效才不弹分享。多文件组新增「单个导出」菜单。
+- 测试：`VersionedPartsTests`（5）、`OwnershipTests`（9）。原有测试未改。
+- 已知限制（未改）：去重用的任务身份不含资源版本（加入会让 B 站短链去重失效），所以新任务仍可能被判为一个内容已变化的旧完成任务的重复。
 
 ### FIFO、重复与“立即取消”
 

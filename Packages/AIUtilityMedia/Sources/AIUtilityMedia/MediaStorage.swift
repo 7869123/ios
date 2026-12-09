@@ -28,21 +28,34 @@ struct StoredTask: Codable, Sendable {
         guard !saved.isEmpty || partTotal != nil || !extra.isEmpty else { return nil }
         return DownloadParts(completed: saved.count, total: partTotal, files: partFiles + extra)
     }
-    func snapshot(revision: UInt64, title: String?) -> DownloadSnapshot {
+    /// Files the task owns besides its current result (the state's files and `partSummary`): parts of an earlier
+    /// version that a retry no longer reuses, or outputs of an earlier generation. They stay exportable and are
+    /// removed by `deleteFiles` together with the rest, so the UI must show them (2026-12-09).
+    func retainedFiles(_ owner: Ownership?) -> [DownloadedFile]? {
+        guard let owner, !owner.deleting else { return nil }
+        let shown = Set(state.files + (partSummary?.files ?? []))
+        let extra = owner.files.filter { !shown.contains($0) }
+        return extra.isEmpty ? nil : extra
+    }
+    func snapshot(revision: UInt64, title: String?, owner: Ownership?) -> DownloadSnapshot {
         DownloadSnapshot(id: id, source: source, title: title ?? DownloadSnapshot.genericTitle, state: state, attemptID: attemptID,
                          revision: revision, createdAt: createdAt, updatedAt: updatedAt, effectiveOptions: effectiveOptions,
-                         parts: partSummary)
+                         parts: partSummary, retainedFiles: retainedFiles(owner))
     }
-    var record: DownloadRecord {
+    func record(owner: Ownership?) -> DownloadRecord {
         DownloadRecord(id: id, source: source, state: state, attemptID: attemptID, effectiveOptions: effectiveOptions,
-                       createdAt: createdAt, updatedAt: updatedAt, parts: partSummary)
+                       createdAt: createdAt, updatedAt: updatedAt, parts: partSummary, retainedFiles: retainedFiles(owner))
     }
 }
 /// One saved part of a task: its files are published under `outputs/<task>/<part folder>/` and listed in the task's
 /// ownership. `key` is a digest of item, variant, effective options and component (no link, title or site ID in clear).
+/// `version` (2026-12-09) is a digest of the resource the part was downloaded from (request address without fragment,
+/// variant format and the size the site stated, Ugoira frame list): a retry reuses the part only while the new resolution
+/// gives the same version. Parts saved before it have no version and are downloaded again.
 struct StoredPart: Codable, Sendable, Equatable {
     let key: String
     let files: [DownloadedFile]
+    var version: String? = nil
 }
 struct Ownership: Codable, Sendable {
     var files: [DownloadedFile]
@@ -54,6 +67,42 @@ struct MediaManifest: Codable, Sendable {
     var nextOrdinal: UInt64 = 0
     var tasks: [StoredTask] = []
     var ownership: [String: Ownership] = [:]
+
+    /// Ownership keys (task IDs) whose records contradict each other: an ownership key that is not a task ID or lists
+    /// a file stored under another task, a file claimed by several tasks, a pending journal that names files of
+    /// another task or already committed files, or a task whose state, parts or kept files are not in its own
+    /// ownership. JSON decoding cannot see this; recovery skips destructive steps for these tasks and deleteFiles
+    /// refuses them, so a damaged manifest never makes the module remove a file it cannot prove the task owns.
+    func ownershipConflicts() -> Set<String> {
+        var conflicts: Set<String> = []
+        var claimsByPath: [String: Set<String>] = [:], claimsByID: [UUID: Set<String>] = [:]
+        for (key, owner) in ownership {
+            if UUID(uuidString: key) == nil { conflicts.insert(key) }
+            for file in owner.files {
+                if Self.taskFolder(file) != key { conflicts.insert(key) }
+                claimsByPath[file.relativePath, default: []].insert(key)
+                claimsByID[file.id, default: []].insert(key)
+            }
+        }
+        for owners in Array(claimsByPath.values) + Array(claimsByID.values) where owners.count > 1 { conflicts.formUnion(owners) }
+        let committed = Set(ownership.values.flatMap { $0.files.map(\.relativePath) })
+        for task in tasks {
+            let key = task.id.rawValue.uuidString
+            for file in task.journal ?? [] where Self.taskFolder(file) != key || committed.contains(file.relativePath) {
+                conflicts.insert(key)
+            }
+            let owned = Set(ownership[key]?.files ?? [])
+            let referenced = task.state.files + (task.parts ?? []).flatMap(\.files) + (task.legacyFiles ?? [])
+            if referenced.contains(where: { !owned.contains($0) }) { conflicts.insert(key) }
+        }
+        return conflicts
+    }
+    /// The `<task>` component of `outputs/<task>/<part folder>/<file>`; nil for any other layout.
+    static func taskFolder(_ file: DownloadedFile) -> String? {
+        let parts = file.relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0] == "outputs" else { return nil }
+        return String(parts[1])
+    }
 }
 
 protocol ManifestStore: Sendable {

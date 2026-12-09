@@ -108,6 +108,14 @@ struct MediaTool: Identifiable {
     @AppStorage("pixivKeepUgoiraArchive") private var keepArchive = false
     @State private var shared: SharedFile?
     @State private var confirmClear = false
+    /// Asked before deleting a task's files, naming every file it really owns (also earlier ones not in its result).
+    @State private var pendingDelete: DeleteRequest?
+
+    private struct DeleteRequest: Identifiable {
+        let id: DownloadID
+        let count: Int
+        let message: String
+    }
 
     var body: some View {
         WorkspacePage {
@@ -138,6 +146,11 @@ struct MediaTool: Identifiable {
                 if let notice = media.notice {
                     Label(notice, systemImage: "info.circle").font(.footnote).foregroundStyle(UtilityTheme.inkSecondary)
                 }
+                if let conflicts = media.snapshot?.ownershipConflicts, !conflicts.isEmpty {
+                    // Found at startup: the module refuses to delete or retry these, so nothing is removed by mistake.
+                    Label("有 \(conflicts.count) 个任务的文件记录互相矛盾。为避免误删，这些任务不能删除或重试；文件仍可导出。",
+                          systemImage: "exclamationmark.shield").font(.footnote).foregroundStyle(UtilityTheme.danger)
+                }
                 if let blocking = media.snapshot?.blockingError {
                     // The queue stops after a failed cleanup until it is retried (or the app restarts).
                     VStack(alignment: .leading, spacing: 6) {
@@ -167,9 +180,44 @@ struct MediaTool: Identifiable {
                 } else {
                     ForEach(tasks) { task in row(task) }
                 }
+                ForEach(media.unlisted) { owned in
+                    // Files whose task record is gone from the history; they stay reachable here.
+                    HStack(spacing: 8) {
+                        Text("历史记录以外的文件 · \(owned.files.count) 个").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                        Spacer()
+                        Button("导出") { Task { await export(owned.files, title: DownloadSnapshot.genericTitle) } }
+                        Button("删除文件", role: .destructive) { requestDelete(owned) }
+                    }
+                    .font(.caption)
+                    Divider()
+                }
             }
         }
         .sheet(item: $shared) { file in ShareSheet(items: file.urls) }
+        .confirmationDialog("删除文件", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible, presenting: pendingDelete) { request in
+            Button("删除全部 \(request.count) 个文件", role: .destructive) { Task { await media.delete(request.id) } }
+            Button("取消", role: .cancel) {}
+        } message: { request in
+            Text(request.message)
+        }
+    }
+
+    /// The confirmation names what `deleteFiles` really removes: the task's result and any earlier files it owns.
+    private func requestDelete(_ task: DownloadSnapshot) {
+        let result = Self.resultFiles(task)
+        let earlier = (task.retainedFiles ?? []).filter { !result.contains($0) }
+        let total = result.count + earlier.count
+        var message = "将删除这个任务拥有的全部 \(total) 个文件"
+        if !earlier.isEmpty {
+            message += "，其中 \(earlier.count) 个是早先保存、不在当前结果里的文件；需要的话请先用「导出早先文件」保存"
+        }
+        pendingDelete = DeleteRequest(id: task.id, count: total, message: message + "。删除后无法恢复。")
+    }
+
+    private func requestDelete(_ owned: OwnedDownload) {
+        pendingDelete = DeleteRequest(id: owned.id, count: owned.files.count,
+                                      message: "将删除这组不在历史记录里的 \(owned.files.count) 个文件。删除后无法恢复。")
     }
 
     private func row(_ task: DownloadSnapshot) -> some View {
@@ -195,6 +243,17 @@ struct MediaTool: Identifiable {
                 }
                 .font(.caption)
             }
+            if let earlier = task.retainedFiles, !earlier.isEmpty, Self.finished(task.state) {
+                // Files the task still owns besides its result (an earlier version or download); deleting the task
+                // removes them too, so they are shown and exportable here.
+                HStack(spacing: 8) {
+                    Text("另有 \(earlier.count) 个早先保存的文件，不在当前结果里").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                    Spacer()
+                    Button("导出早先文件") { Task { await export(earlier, title: task.title) } }
+                    if !Self.offersDelete(task) { Button("删除文件", role: .destructive) { requestDelete(task) } }
+                }
+                .font(.caption)
+            }
             Divider()
         }
     }
@@ -204,7 +263,7 @@ struct MediaTool: Identifiable {
         case .failed, .cancelled, .interrupted:
             if let saved = task.parts?.files, !saved.isEmpty {
                 exportButtons(saved, title: task.title, partial: true)
-                Button("删除文件", role: .destructive) { Task { await media.delete(task.id) } }
+                Button("删除文件", role: .destructive) { requestDelete(task) }
             }
         default:
             EmptyView()
@@ -224,6 +283,14 @@ struct MediaTool: Identifiable {
         if !archives.isEmpty {
             Button(partial ? "导出已完成压缩包" : "导出压缩包") { Task { await export(archives, title: title) } }
         }
+        if files.count > 1 {
+            // One file at a time, e.g. when a single page is all that is needed.
+            Menu("单个导出") {
+                ForEach(Array(files.enumerated()), id: \.offset) { index, file in
+                    Button("第 \(index + 1) 个文件") { Task { await export([file], title: Self.singleTitle(title, index)) } }
+                }
+            }
+        }
     }
 
     @ViewBuilder private func actions(_ task: DownloadSnapshot) -> some View {
@@ -234,7 +301,7 @@ struct MediaTool: Identifiable {
             Button("重试") { Task { await media.retry(task.id) } }
         case .completed(let files):
             exportButtons(files, title: task.title, partial: false)
-            Button("删除文件", role: .destructive) { Task { await media.delete(task.id) } }
+            Button("删除文件", role: .destructive) { requestDelete(task) }
         case .deletionIncomplete(let files):
             if !files.isEmpty { Button("导出剩余") { Task { await export(files, title: task.title) } } }
             Button("重新删除", role: .destructive) { Task { await media.delete(task.id) } }
@@ -245,6 +312,39 @@ struct MediaTool: Identifiable {
 
     private func export(_ files: [DownloadedFile], title: String) async {
         if let urls = await media.exportURLs(files, title: title) { shared = SharedFile(urls: urls) }
+    }
+
+    /// Files shown as the task's result: the state's files and the saved parts of an unfinished task.
+    static func resultFiles(_ task: DownloadSnapshot) -> [DownloadedFile] {
+        var files: [DownloadedFile]
+        switch task.state {
+        case .completed(let list), .deletionIncomplete(let list): files = list
+        default: files = []
+        }
+        for file in task.parts?.files ?? [] where !files.contains(file) { files.append(file) }
+        return files
+    }
+
+    static func finished(_ state: DownloadState) -> Bool {
+        switch state {
+        case .completed, .duplicate, .deletionIncomplete, .failed, .cancelled, .interrupted: true
+        default: false
+        }
+    }
+
+    /// Whether the row already has a delete button next to its result.
+    static func offersDelete(_ task: DownloadSnapshot) -> Bool {
+        switch task.state {
+        case .completed, .deletionIncomplete: true
+        case .failed, .cancelled, .interrupted: !(task.parts?.files.isEmpty ?? true)
+        default: false
+        }
+    }
+
+    /// Name for one file exported on its own: the task title with the file's number (the date-based default name
+    /// stays as it is for untitled tasks).
+    static func singleTitle(_ title: String, _ index: Int) -> String {
+        title == DownloadSnapshot.genericTitle ? title : "\(title) \(index + 1)"
     }
 
     /// Real titles are known only after a link is resolved in this run (never stored on disk); until then the row

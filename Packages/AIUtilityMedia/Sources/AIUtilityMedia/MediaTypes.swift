@@ -278,12 +278,29 @@ public struct DownloadSnapshot: Codable, Sendable, Equatable, Identifiable {
     public let effectiveOptions: SiteOptions?
     /// Saved parts and how many the task has (2026-12-05); nil when nothing is known yet (or for older records).
     public let parts: DownloadParts?
+    /// Files the task still owns that are not part of its current result (`state` files and `parts.files`): parts of
+    /// an earlier version that a retry downloaded again, or outputs of an earlier generation (2026-12-09). They may be
+    /// missing on disk. Exportable through `fileURL(for:)`, and `deleteFiles(for:)` removes them with the rest of the
+    /// task's files. nil when the task owns nothing else.
+    public let retainedFiles: [DownloadedFile]?
 }
 public struct DownloadQueueSnapshot: Sendable, Equatable {
     public let revision: UInt64
     public let tasks: [DownloadSnapshot]
     public let activeID: DownloadID?
     public let blockingError: MediaError?
+    /// Tasks whose stored file ownership contradicts other records (damaged manifest), found when the manager started
+    /// (2026-12-09). Their files stay exportable; recovery skipped destructive steps for them and `deleteFiles(for:)`
+    /// refuses them with `integrityMismatch`. Some may no longer have a row (history cleared).
+    public let ownershipConflicts: [DownloadID]
+}
+/// Files a task owns, listed whether or not its record is still in the history (2026-12-09): after
+/// `clearHistory(keepingFiles: false)` or a restart, this is how the files are found again to export or delete.
+public struct OwnedDownload: Sendable, Equatable, Identifiable {
+    public let id: DownloadID
+    public let files: [DownloadedFile]
+    /// False once the task's record has been cleared from the history.
+    public let listed: Bool
 }
 public struct DownloadRecord: Codable, Sendable, Equatable, Identifiable {
     public let id: DownloadID
@@ -295,6 +312,8 @@ public struct DownloadRecord: Codable, Sendable, Equatable, Identifiable {
     public let updatedAt: Date
     /// Same as `DownloadSnapshot.parts` (2026-12-05).
     public let parts: DownloadParts?
+    /// Same as `DownloadSnapshot.retainedFiles` (2026-12-09).
+    public let retainedFiles: [DownloadedFile]?
 }
 public struct EnqueueReceipt: Sendable, Equatable {
     public enum Disposition: Sendable, Equatable { case created, alreadyQueued, alreadyCompleted, retryRequired }

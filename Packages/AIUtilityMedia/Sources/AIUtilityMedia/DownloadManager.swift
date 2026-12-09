@@ -40,62 +40,90 @@ public actor DownloadManager {
     private var blockingError: MediaError?
     private var pendingFinish: DownloadState?
     private var closing = false
+    /// Ownership keys whose manifest records contradict each other (found at startup, see
+    /// `MediaManifest.ownershipConflicts`): never retried, deleted or rolled back by the module, only exported.
+    private var conflicts: Set<String> = []
 
     public init(configuration: DownloadConfiguration) async throws(MediaError) {
         do {
             try Task.checkCancellation()
             let env = try MediaEnvironment.production(configuration)
-            self.env = env; self.manifest = try Self.restore(env)
+            let restored = try Self.restore(env)
+            self.env = env; self.manifest = restored.manifest; self.conflicts = restored.conflicts
             try Task.checkCancellation()
         } catch { throw Self.storageError(error) }
     }
     init(environment: MediaEnvironment) throws {
-        env = environment; manifest = try Self.restore(environment)
+        let restored = try Self.restore(environment)
+        env = environment; manifest = restored.manifest; conflicts = restored.conflicts
     }
     private static func storageError(_ error: any Error) -> MediaError {
         if error is CancellationError { return .cancelled }
         return error as? MediaError ?? .storageUnavailable
     }
-    private static func restore(_ env: MediaEnvironment) throws -> MediaManifest {
+    /// Only a manifest that cannot be read or saved stops startup. Recovery of single files and tasks is isolated: a
+    /// file that cannot be confirmed is kept (never removed) and reported on its task, and the other tasks load.
+    private static func restore(_ env: MediaEnvironment) throws -> (manifest: MediaManifest, conflicts: Set<String>) {
         var value = try env.repository.load()
         guard value.schemaVersion == 1 else { throw MediaError.storageUnavailable }
-        // A published-but-uncommitted directory is rolled back, never promoted without final metadata.
+        // Cross-record ownership is checked before any recovery step that removes files.
+        let conflicts = value.ownershipConflicts()
         for i in value.tasks.indices {
-            if let journal = value.tasks[i].journal {
-                for file in journal { _ = try env.files.remove(file) }
+            let key = value.tasks[i].id.rawValue.uuidString
+            if let journal = value.tasks[i].journal, !conflicts.contains(key) {
+                // A published-but-uncommitted directory is rolled back, never promoted without final metadata. A file
+                // that cannot be confirmed as the one published (replaced, unreadable) is left on disk untouched.
+                for file in journal { _ = try? env.files.remove(file) }
                 value.tasks[i].journal = nil
             }
             if !value.tasks[i].state.terminal {
                 // Runtime links are never persisted, so no restored row (running or still pending) can run
                 // until the user re-enters its link and retries. Ordinals are kept for display order.
                 value.tasks[i].state = .interrupted
-                try env.files.cleanup(value.tasks[i].id, attempt: value.tasks[i].attemptID)
+                // Caches only (each attempt uses a new folder): a leftover folder must not stop startup.
+                try? env.files.cleanup(value.tasks[i].id, attempt: value.tasks[i].attemptID)
             }
         }
-        try reconcileDeletions(&value, env: env)
-        // Tasks left failed, cancelled or interrupted by a version before per-file saving have no part records,
-        // yet may still own downloaded files (for example the outputs of an earlier completion): list the ones
-        // still present so the row offers them for export.
-        for i in value.tasks.indices where (value.tasks[i].parts ?? []).isEmpty && value.tasks[i].legacyFiles == nil {
+        reconcileDeletions(&value, env: env)
+        for i in value.tasks.indices {
+            let owner = value.ownership[value.tasks[i].id.rawValue.uuidString]
+            if let listed = value.tasks[i].legacyFiles {
+                // Listed on an earlier launch: files lost or replaced since then are dropped again, so the row only
+                // offers files that can still be exported.
+                let present = listed.filter { file in
+                    guard let owner, !owner.deleting, owner.files.contains(file) else { return false }
+                    return (try? env.files.locate(file)) != nil
+                }
+                value.tasks[i].legacyFiles = present.isEmpty ? nil : present
+                continue
+            }
+            // Tasks left failed, cancelled or interrupted by a version before per-file saving have no part records,
+            // yet may still own downloaded files (for example the outputs of an earlier completion): list the ones
+            // still present so the row offers them for export.
+            guard (value.tasks[i].parts ?? []).isEmpty else { continue }
             switch value.tasks[i].state {
             case .failed, .cancelled, .interrupted: break
             default: continue
             }
-            guard let owner = value.ownership[value.tasks[i].id.rawValue.uuidString], !owner.deleting else { continue }
+            guard let owner, !owner.deleting else { continue }
             let present = owner.files.filter { (try? env.files.locate($0)) != nil }
             if !present.isEmpty { value.tasks[i].legacyFiles = present }
         }
         value.revision += 1
         try env.repository.save(value)
-        return value
+        return (value, conflicts)
     }
-    private static func reconcileDeletions(_ value: inout MediaManifest, env: MediaEnvironment) throws {
+    /// Finishes deletions interrupted after their intent was saved. Files confirmed missing are dropped; every other
+    /// file (present, replaced, unreadable) stays owned and the task becomes deletionIncomplete, so one abnormal
+    /// file never stops the manager from starting and nothing is removed here.
+    private static func reconcileDeletions(_ value: inout MediaManifest, env: MediaEnvironment) {
         for key in Array(value.ownership.keys) {
             guard let owner = value.ownership[key], owner.deleting else { continue }
             var remaining: [DownloadedFile] = []
             for file in owner.files {
                 do { _ = try env.files.locate(file); remaining.append(file) }
                 catch MediaError.outputMissing { continue }
+                catch { remaining.append(file) }
             }
             if remaining.isEmpty { value.ownership.removeValue(forKey: key) }
             else { value.ownership[key] = Ownership(files: remaining, deleting: false) }
@@ -165,21 +193,25 @@ public actor DownloadManager {
         return EnqueueReceipt(id: id, disposition: .created)
     }
     private func receipt(alias: String) -> EnqueueReceipt? {
-        guard let row = manifest.tasks.first(where: {
-            if case .deletionIncomplete = $0.state { return false }; return $0.alias == alias
-        }) else { return nil }
-        let disposition: EnqueueReceipt.Disposition
-        switch row.state {
-        case .completed(let files): disposition = files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired
-        case .duplicate(let existing):
-            if let original = manifest.tasks.first(where: { $0.id == existing }), case .completed(let files) = original.state {
-                return EnqueueReceipt(id: existing, disposition: files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired)
+        // Rows that cannot be continued are skipped: partly deleted ones, rows with conflicting ownership records, and
+        // duplicate rows whose original is gone (kept only because they still own files of their own).
+        for row in manifest.tasks where row.alias == alias && !conflicts.contains(row.id.rawValue.uuidString) {
+            let disposition: EnqueueReceipt.Disposition
+            switch row.state {
+            case .deletionIncomplete: continue
+            case .completed(let files): disposition = files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired
+            case .duplicate(let existing):
+                if let original = manifest.tasks.first(where: { $0.id == existing }), !conflicts.contains(existing.rawValue.uuidString),
+                   case .completed(let files) = original.state {
+                    return EnqueueReceipt(id: existing, disposition: files.allSatisfy { (try? env.files.locate($0)) != nil } ? .alreadyCompleted : .retryRequired)
+                }
+                continue // The referenced history/output was removed; an orphan dedup alias is not reused.
+            case .failed, .cancelled, .interrupted: disposition = .retryRequired
+            default: disposition = .alreadyQueued
             }
-            return nil // The referenced history/output was removed; do not keep an orphan dedup alias.
-        case .failed, .cancelled, .interrupted, .deletionIncomplete: disposition = .retryRequired
-        default: disposition = .alreadyQueued
+            return EnqueueReceipt(id: row.id, disposition: disposition)
         }
-        return EnqueueReceipt(id: row.id, disposition: disposition)
+        return nil
     }
     public func cancel(_ id: DownloadID) -> CancelResult {
         guard let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { return .notFound }
@@ -198,6 +230,9 @@ public actor DownloadManager {
         guard !Task.isCancelled else { throw .cancelled }
         guard !closing, blockingError == nil,
               let index = manifest.tasks.firstIndex(where: { $0.id == id }) else { throw .invalidState }
+        // Its records may name files of another task (or a journal of committed files): a failed attempt's rollback
+        // could then remove them.
+        guard !conflicts.contains(id.rawValue.uuidString) else { throw .integrityMismatch }
         switch manifest.tasks[index].state {
         case .failed, .cancelled, .interrupted: break
         case .completed(let files):
@@ -229,7 +264,7 @@ public actor DownloadManager {
             } catch { throw Self.storageError(error) }
             self.active = nil; pendingFinish = nil
         } else {
-            do { var next = manifest; try Self.reconcileDeletions(&next, env: env); try commit(next) }
+            do { var next = manifest; Self.reconcileDeletions(&next, env: env); try commit(next) }
             catch { throw Self.storageError(error) }
         }
         blockingError = nil; broadcast(); schedule()
@@ -246,11 +281,26 @@ public actor DownloadManager {
     private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
     public func history() async throws(MediaError) -> [DownloadRecord] {
         guard !Task.isCancelled else { throw .cancelled }
-        return manifest.tasks.filter { $0.state.terminal }.sorted { $0.ordinal < $1.ordinal }.map(\.record)
+        let owners = manifest.ownership
+        return manifest.tasks.filter { $0.state.terminal }.sorted { $0.ordinal < $1.ordinal }
+            .map { $0.record(owner: owners[$0.id.rawValue.uuidString]) }
+    }
+    /// Every task that owns files, also those whose record was cleared from the history (`listed == false`), in a
+    /// stable order. Their files are exported with `fileURL(for:)` and removed with `deleteFiles(for:)`.
+    public func ownedDownloads() async throws(MediaError) -> [OwnedDownload] {
+        guard !Task.isCancelled else { throw .cancelled }
+        let listed = Set(manifest.tasks.map { $0.id.rawValue.uuidString })
+        var owned: [OwnedDownload] = []
+        for (key, owner) in manifest.ownership where !owner.deleting && !owner.files.isEmpty {
+            guard let raw = UUID(uuidString: key) else { continue }
+            owned.append(OwnedDownload(id: DownloadID(rawValue: raw), files: owner.files, listed: listed.contains(key)))
+        }
+        return owned.sorted { $0.id.rawValue.uuidString < $1.id.rawValue.uuidString }
     }
     /// Drops terminal records and their dedup aliases; never deletes files. With `keepingFiles`, rows that still own
     /// files (completed, deletion incomplete, or a failed re-download that kept earlier outputs) stay listed, so the
-    /// UI can still reach those files through the row's ID.
+    /// UI can still reach those files through the row's ID. Without it, files of dropped rows stay owned and are
+    /// found again through `ownedDownloads()` (also after a restart).
     public func clearHistory(keepingFiles: Bool = false) async throws(MediaError) {
         guard !Task.isCancelled else { throw .cancelled }
         var next = manifest
@@ -269,6 +319,8 @@ public actor DownloadManager {
         if let index, !manifest.tasks[index].state.terminal { throw .invalidState }
         let key = id.rawValue.uuidString
         guard var owner = manifest.ownership[key], !owner.deleting else { throw .notFound }
+        // Records of this task contradict others (a file may belong to another task): nothing is removed.
+        guard !conflicts.contains(key) else { throw .integrityMismatch }
         if Task.isCancelled { throw .cancelled }
         owner.deleting = true; var next = manifest; next.ownership[key] = owner
         try commit(next) // Durable intent before irreversible file operations.
@@ -292,7 +344,12 @@ public actor DownloadManager {
                 next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining)
             }
         }
-        next.tasks.removeAll { if case .duplicate(let existing) = $0.state { existing == id } else { false } }
+        let owners = next.ownership // Not read through `next` inside the closure: overlapping access.
+        next.tasks.removeAll { task in
+            guard case .duplicate(let existing) = task.state, existing == id else { return false }
+            // A duplicate row that owns files of its own (an earlier download) stays, so those files remain reachable.
+            return owners[task.id.rawValue.uuidString] == nil
+        }
         do { try commit(next) }
         catch { blockingError = .storageUnavailable; broadcast(); throw .storageUnavailable }
         inputs.removeValue(forKey: id); broadcast()
@@ -322,9 +379,11 @@ public actor DownloadManager {
         let tasks = manifest.tasks.sorted { $0.ordinal < $1.ordinal }.map { task -> DownloadSnapshot in
             var task = task
             if case .queued = task.state { position += 1; task.state = .queued(position: position) }
-            return task.snapshot(revision: manifest.revision, title: titles[task.id])
+            return task.snapshot(revision: manifest.revision, title: titles[task.id], owner: manifest.ownership[task.id.rawValue.uuidString])
         }
-        return DownloadQueueSnapshot(revision: manifest.revision, tasks: tasks, activeID: active?.id, blockingError: blockingError)
+        let conflicted = conflicts.sorted().compactMap { key in UUID(uuidString: key).map { raw in DownloadID(rawValue: raw) } }
+        return DownloadQueueSnapshot(revision: manifest.revision, tasks: tasks, activeID: active?.id, blockingError: blockingError,
+                                     ownershipConflicts: conflicted)
     }
     private func broadcast() { let value = snapshot(); observers.values.forEach { $0.yield(value) } }
     private func schedule() {
@@ -428,19 +487,27 @@ public actor DownloadManager {
         let identity = StableDigest.hex(plans.map { Self.selectionKey(.variant(itemID: $0.itemID, variantID: $0.variant.id)) + Self.optionKey($0.effectiveOptions) }.joined(separator: "|"))
         let units = Self.units(plans)
         guard let index = manifest.tasks.firstIndex(where: { $0.id == id }), isCurrent(id, attempt) else { throw MediaError.cancelled }
-        // Parts saved by an earlier attempt are kept while this resolution still contains them and their files are
-        // intact; everything else is downloaded (again). Files of dropped parts stay in the ownership list.
-        let keys = Set(units.map(\.key))
+        // Parts saved by an earlier attempt are kept while this resolution still contains them with the same resource
+        // version (so a reordered, replaced or changed work is never stitched from two versions) and their files are
+        // intact; everything else is downloaded (again). A part saved before versions were recorded cannot be matched
+        // and is downloaded again. Files of dropped parts stay owned and are listed as the task's retained files.
+        var versions: [String: String] = [:]
+        for unit in units { versions[unit.key] = unit.version }
         let kept = (manifest.tasks[index].parts ?? []).filter { part in
-            keys.contains(part.key) && part.files.allSatisfy { (try? env.files.locate($0)) != nil }
+            guard let version = part.version, versions[part.key] == version else { return false }
+            return part.files.allSatisfy { (try? env.files.locate($0)) != nil }
         }
+        // A task that owns files of its own (earlier parts or generation) is never reduced to a duplicate reference,
+        // which would leave those files without an export or delete entry.
+        let ownsFiles = !(manifest.ownership[id.rawValue.uuidString]?.files.isEmpty ?? true)
         var next = manifest
         next.tasks[index].identity = identity; next.tasks[index].source = plans.first?.itemID.source
         next.tasks[index].effectiveOptions = plans.first?.effectiveOptions
         next.tasks[index].parts = kept; next.tasks[index].partTotal = units.count
         try commit(next)
-        if kept.isEmpty, let other = manifest.tasks.first(where: { task in
-            guard task.id != id, task.identity == identity else { return false }
+        if kept.isEmpty, !ownsFiles, let other = manifest.tasks.first(where: { task in
+            // A task with conflicting ownership records is not offered as the original (its files cannot be managed).
+            guard task.id != id, task.identity == identity, !conflicts.contains(task.id.rawValue.uuidString) else { return false }
             if case .completed(let files) = task.state { return files.allSatisfy { (try? env.files.locate($0)) != nil } }
             return false
         }) {
@@ -532,7 +599,9 @@ public actor DownloadManager {
             try env.files.publish(folder, files: files)
             saved[unit.key] = files
             next = manifest; next.tasks[index].journal = nil
-            next.tasks[index].parts = units.compactMap { other in saved[other.key].map { StoredPart(key: other.key, files: $0) } }
+            next.tasks[index].parts = units.compactMap { other in
+                saved[other.key].map { StoredPart(key: other.key, files: $0, version: other.version) }
+            }
             let owner = id.rawValue.uuidString
             next.ownership[owner] = Ownership(files: (next.ownership[owner]?.files ?? []) + files, deleting: false)
             if last {
@@ -555,6 +624,8 @@ public actor DownloadManager {
     /// (Ugoira) is a single part, because the GIF needs all of its frame archives.
     private struct TransferUnit {
         let key: String
+        /// See `StoredPart.version`.
+        let version: String
         let plan: MediaTransferPlan
         let components: [MediaComponent]
     }
@@ -571,10 +642,34 @@ public actor DownloadManager {
             for group in groups {
                 let raw = base + ":" + group.suffix
                 let occurrence = seen[raw, default: 0]; seen[raw] = occurrence + 1
-                units.append(TransferUnit(key: StableDigest.hex(raw + ":" + String(occurrence)), plan: plan, components: group.components))
+                units.append(TransferUnit(key: StableDigest.hex(raw + ":" + String(occurrence)),
+                                          version: resourceVersion(plan, components: group.components),
+                                          plan: plan, components: group.components))
             }
         }
         return units
+    }
+    /// Digest of the resource a part is downloaded from: the request addresses (canonical, without fragment), the
+    /// variant's format and the dimensions/size the site stated, and for Ugoira the frame list. Sites put the media ID
+    /// or upload time into these addresses (Pixiv original paths, X media names), so a reordered, replaced or updated
+    /// page gives another version. Addresses with changing signatures never match: such parts are downloaded again,
+    /// which is the safe side. Stored as a digest only; no address is written to the manifest.
+    private static func resourceVersion(_ plan: MediaTransferPlan, components: [MediaComponent]) -> String {
+        let variant = plan.variant
+        let width: String = variant.width.map { String($0) } ?? "-"
+        let height: String = variant.height.map { String($0) } ?? "-"
+        let size: String = variant.estimatedBytes.map { String($0) } ?? "-"
+        var fields: [String] = ["v1", variant.id, variant.kind.rawValue, variant.fileExtension, width + "x" + height, size]
+        for component in components {
+            let url = component.requestURL()
+            let address: String = (try? URLSafety.canonical(url)) ?? url.absoluteString
+            fields.append(component.id + "=" + address)
+        }
+        if case .ugoiraToGIF(let keepArchive) = plan.assembly {
+            fields.append(keepArchive ? "gif+archive" : "gif")
+            fields.append(plan.ugoiraFrames.map { frame in frame.file + ":" + String(frame.delayMilliseconds) }.joined(separator: ","))
+        }
+        return StableDigest.hex(fields.joined(separator: "|"))
     }
     /// Space to require before a transfer. Sites rarely state image sizes; assuming the 1 GiB file cap for every
     /// picture made X/Pixiv images fail with "storage full" on devices with about 1.1 GB free. Unknown images and
