@@ -238,24 +238,45 @@ struct SauceNAOKeychain: SearchCredentialSource {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
          kSecAttrAccount as String: "api-key"]
     }
-    func sauceNAOKey() async throws -> String? { Self.load() }
-    static func load() -> String? {
+    func sauceNAOKey() async throws -> String? { try Self.load() }
+    /// nil only when no key is stored. Any other Keychain failure (e.g. locked device) throws
+    /// `storageUnavailable` so the search reports it instead of treating it as "not configured".
+    static func load() throws(MediaError) -> String? {
         var request = query()
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data, let key = String(data: data, encoding: .utf8) else {
+            throw .storageUnavailable
+        }
+        return key
     }
-    static var isConfigured: Bool { load() != nil }
+    /// A key that exists but cannot be read right now still counts as configured, so the page shows it as saved
+    /// (with 移除 available) instead of asking for it again; the search then reports the Keychain error.
+    static var isConfigured: Bool {
+        do { return try load() != nil } catch { return true }
+    }
+    /// Never deletes first: SecItemUpdate replaces the stored key in place and SecItemAdd runs only when no
+    /// item exists, so a failed save leaves the previous key untouched.
     @discardableResult static func save(_ key: String) -> Bool {
-        SecItemDelete(query() as CFDictionary)
-        var item = query()
-        item[kSecValueData as String] = Data(key.utf8)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        let attributes: [String: Any] = [kSecValueData as String: Data(key.utf8),
+                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        var status = SecItemUpdate(query() as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var item = query()
+            item.merge(attributes) { _, new in new }
+            status = SecItemAdd(item as CFDictionary, nil)
+        }
+        return status == errSecSuccess
     }
-    static func remove() { SecItemDelete(query() as CFDictionary) }
+    /// True when no key remains afterwards (an already missing key counts as removed); false when the
+    /// Keychain refused, in which case the key is still stored.
+    static func remove() -> Bool {
+        let status = SecItemDelete(query() as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
 }
 
 /// System share sheet for exported files (save to Files/Photos, AirDrop, ...).

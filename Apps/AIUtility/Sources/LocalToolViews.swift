@@ -312,6 +312,8 @@ private struct ToolStatusRow: View {
     @State private var running = false
     @State private var error: String?
     @State private var searchTask: Task<Void, Never>?
+    /// Bumped whenever a search starts or is abandoned; a search may only touch the page while its token is current.
+    @State private var generation = 0
 
     var body: some View {
         WorkspacePage {
@@ -319,9 +321,10 @@ private struct ToolStatusRow: View {
             UtilityCard {
                 HStack { Text("搜索来源").font(.headline); Spacer(); StatusChip(status: .untested) }
                 Picker("来源", selection: $source) { ForEach(Source.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented)
+                    .disabled(running) // The running search already has its destination fixed.
                 switch source {
                 case .soutubot:
-                    Toggle("严格模式（减少相似但不同的结果）", isOn: $strict).font(.subheadline)
+                    Toggle("严格模式（减少相似但不同的结果）", isOn: $strict).font(.subheadline).disabled(running)
                     Text("不需要 Key。按网页本身的请求方式接入，这个接口没有公开文档，网站改版后可能失效。结果可能包含成人向内容。")
                         .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
                 case .sauceNAO:
@@ -340,10 +343,30 @@ private struct ToolStatusRow: View {
         }
         .onChange(of: pick) { _, item in
             guard let item else { return }
-            searchTask = Task { await search(item) }
+            startSearch(item)
         }
-        .onChange(of: source) { _, _ in matches = nil; error = nil }
-        .onDisappear { searchTask?.cancel() }
+        .onChange(of: source) { _, _ in abandonSearch(); pick = nil; matches = nil; error = nil }
+        .onDisappear { abandonSearch(); pick = nil }
+    }
+
+    /// Fixes where the picked image goes before anything is awaited: the provider is built from the source and
+    /// options chosen at this moment, so changing them later cannot redirect this upload.
+    private func startSearch(_ item: PhotosPickerItem) {
+        abandonSearch()
+        let provider: any ReverseImageSearchProvider = switch source {
+        case .soutubot: SoutubotProvider(strict: strict)
+        case .sauceNAO: SauceNAOProvider(credentials: SauceNAOKeychain())
+        }
+        let token = generation
+        running = true; error = nil; matches = nil
+        searchTask = Task { await search(item, with: provider, token: token) }
+    }
+
+    /// Cancels the running search and invalidates its token, so a late result or error from it is dropped.
+    private func abandonSearch() {
+        searchTask?.cancel(); searchTask = nil
+        generation &+= 1
+        running = false
     }
 
     @ViewBuilder private var sauceNAOKey: some View {
@@ -351,17 +374,21 @@ private struct ToolStatusRow: View {
             HStack {
                 Label("SauceNAO Key 已保存在本机钥匙串", systemImage: "key.fill").font(.subheadline)
                 Spacer()
-                Button("移除", role: .destructive) { SauceNAOKeychain.remove(); hasKey = false }
+                Button("移除", role: .destructive) {
+                    // Only report removal when the Keychain confirms it; otherwise the key is still there.
+                    if SauceNAOKeychain.remove() { hasKey = false; error = nil } else { error = "Key 移除失败：钥匙串暂时无法访问，Key 仍保存在本机，请稍后再试。" }
+                }
+                .disabled(running)
             }
         } else {
-            SecureField("在 saucenao.com 账号页获取的 API Key", text: $keyDraft).utilityField()
+            SecureField("在 saucenao.com 账号页获取的 API Key", text: $keyDraft).utilityField().disabled(running)
             Button("保存 Key") {
                 let key = keyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                 // Same format check the search uses; saving a key it would refuse only looked successful.
                 guard SauceNAOProvider.validKey(key) else { error = "Key 格式不对：应为 saucenao.com 账号页上的一串字母和数字。"; return }
                 if SauceNAOKeychain.save(key) { hasKey = true; keyDraft = ""; error = nil } else { error = "Key 保存失败。" }
             }
-            .disabled(keyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(running || keyDraft.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         Text("这个 Key 与 AI 供应商的 Key 分开保存，不会用于翻译。").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
     }
@@ -396,23 +423,32 @@ private struct ToolStatusRow: View {
         }
     }
 
-    private func search(_ item: PhotosPickerItem) async {
-        running = true; error = nil; matches = nil
-        defer { running = false; pick = nil }
-        guard let original = try? await item.loadTransferable(type: Data.self), !Task.isCancelled else {
-            error = Task.isCancelled ? MediaError.cancelled.userMessage : "图片无法读取。"; return
+    /// Runs one search against the provider fixed in `startSearch`. After every await it checks that it is still
+    /// the current search; a cancelled or superseded one never uploads and never writes results or errors.
+    private func search(_ item: PhotosPickerItem, with provider: any ReverseImageSearchProvider, token: Int) async {
+        func isCurrent() -> Bool { token == generation && !Task.isCancelled }
+        defer { if token == generation { running = false; pick = nil } }
+        guard let original = try? await item.loadTransferable(type: Data.self) else {
+            if isCurrent() { error = "图片无法读取。" }
+            return
         }
+        guard isCurrent() else { return }
         // Upload a re-encoded JPEG: HEIC photos are accepted, large ones fit the services' size limits, and EXIF
         // (location, device) is not sent along with the picture.
         guard let data = await Task.detached(priority: .userInitiated, operation: { searchUpload(original) }).value else {
-            error = "这张图片无法转换为可上传的格式。"; return
+            if isCurrent() { error = "这张图片无法转换为可上传的格式。" }
+            return
         }
-        let provider: any ReverseImageSearchProvider = switch source {
-        case .soutubot: SoutubotProvider(strict: strict)
-        case .sauceNAO: SauceNAOProvider(credentials: SauceNAOKeychain())
+        // Last check before anything leaves the device.
+        guard isCurrent() else { return }
+        do {
+            let found = try await provider.search(image: data)
+            guard isCurrent() else { return }
+            matches = found
+        } catch {
+            guard isCurrent() else { return }
+            self.error = error.userMessage
         }
-        do { matches = try await provider.search(image: data) }
-        catch { self.error = error.userMessage }
     }
 }
 
