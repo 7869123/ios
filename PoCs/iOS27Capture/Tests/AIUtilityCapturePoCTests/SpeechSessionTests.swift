@@ -140,7 +140,8 @@ func lateOlderCallbackDoesNotCancelTheCurrentRequestsEndMark() async throws {
     #expect(ledger.ending(taskCompleted: true, deadlinePassed: false) == .final)
     #expect(ledger.finalText == "good morning")
     // A reordered partial or a later error cannot replace the final result.
-    #expect(!ledger.record(text: "good", isFinal: false, failed: true))
+    let recordResult1 = ledger.record(text: "good", isFinal: false, failed: true)
+    #expect(!recordResult1)
     #expect(ledger.ending(taskCompleted: true, deadlinePassed: true) == .final)
 }
 
@@ -162,16 +163,19 @@ func lateOlderCallbackDoesNotCancelTheCurrentRequestsEndMark() async throws {
 @Test func newSessionWithoutAudioNeverShowsThePreviousSessionsText() {
     var caption = SessionScopedText<Int>(placeholder: "等待系统音频")
     caption.begin(1)
-    #expect(caption.show("session A text", for: 1))
+    let showResult2 = caption.show("session A text", for: 1)
+    #expect(showResult2)
     #expect(caption.text == "session A text")
     caption.end()
     #expect(caption.text == "等待系统音频")
     caption.begin(2) // B starts and receives no audio.
     #expect(caption.text == "等待系统音频")
     // A late update from A is ignored.
-    #expect(!caption.show("late A text", for: 1))
+    let showResult3 = caption.show("late A text", for: 1)
+    #expect(!showResult3)
     #expect(caption.text == "等待系统音频")
-    #expect(caption.show("session B text", for: 2))
+    let showResult4 = caption.show("session B text", for: 2)
+    #expect(showResult4)
     #expect(caption.text == "session B text")
 }
 
@@ -184,12 +188,14 @@ private final class ControllerToken {}
     let id = ObjectIdentifier(controller)
     var ledger = PictureInPictureLedger()
     ledger.attach(id)
-    #expect(ledger.requestStart(id))
+    let requestStartResult5 = ledger.requestStart(id)
+    #expect(requestStartResult5)
     #expect(ledger.didStart(id) == .waiting)
     #expect(ledger.requestStop(id, systemActive: true) == .callStop)
     ledger.stopCalled()
     #expect(ledger.observe(id, systemActive: true) == .waiting) // Still active: not released.
-    #expect(!ledger.requestStart(id)) // A start cannot interrupt the stop.
+    let requestStartResult6 = ledger.requestStart(id)
+    #expect(!requestStartResult6) // A start cannot interrupt the stop.
     #expect(ledger.didStop(id) == .stopped)
     withExtendedLifetime(controller) {}
 }
@@ -199,7 +205,8 @@ private final class ControllerToken {}
     let id = ObjectIdentifier(controller)
     var ledger = PictureInPictureLedger()
     ledger.attach(id)
-    #expect(ledger.requestStart(id))
+    let requestStartResult7 = ledger.requestStart(id)
+    #expect(requestStartResult7)
     #expect(ledger.requestStop(id, systemActive: false) == .waiting)
     ledger.stopCalled()
     // Inactive while the start is pending is not a confirmation.
@@ -217,7 +224,8 @@ private final class ControllerToken {}
     let id = ObjectIdentifier(controller)
     var ledger = PictureInPictureLedger()
     ledger.attach(id)
-    #expect(ledger.requestStart(id))
+    let requestStartResult8 = ledger.requestStart(id)
+    #expect(requestStartResult8)
     #expect(ledger.requestStop(id, systemActive: false) == .waiting)
     #expect(ledger.observe(id, systemActive: false) == .waiting)
     ledger.stopDidTimeOut() // First stop: visible failure, controller kept.
@@ -231,7 +239,8 @@ private final class ControllerToken {}
     let id = ObjectIdentifier(controller)
     var ledger = PictureInPictureLedger()
     ledger.attach(id)
-    #expect(ledger.requestStart(id))
+    let requestStartResult9 = ledger.requestStart(id)
+    #expect(requestStartResult9)
     _ = ledger.didStart(id)
     #expect(!ledger.isStopped)
     #expect(ledger.didStop(id) == .stopped)
@@ -247,7 +256,8 @@ private final class ControllerToken {}
     ledger.attach(ObjectIdentifier(old))
     ledger.detach()
     ledger.attach(ObjectIdentifier(new))
-    #expect(ledger.requestStart(ObjectIdentifier(new)))
+    let requestStartResult10 = ledger.requestStart(ObjectIdentifier(new))
+    #expect(requestStartResult10)
     _ = ledger.didStart(ObjectIdentifier(new))
     #expect(ledger.didStop(ObjectIdentifier(old)) == nil)
     #expect(ledger.didStart(ObjectIdentifier(old)) == nil)

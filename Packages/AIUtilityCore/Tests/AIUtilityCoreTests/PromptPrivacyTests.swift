@@ -280,7 +280,7 @@ private actor DuplicatingTransport: HTTPTransport {
     editor.edit("sk-test-abcdefgh12345678", for: .discordScreenshot)
     let startedRefused = editor.beginSave(.discordScreenshot)
     let refused = try #require(startedRefused)
-    applied = editor.fail(refused)
+    applied = editor.fail(refused.ticket)
     #expect(applied)
     #expect(editor.text(for: .discordScreenshot) == "sk-test-abcdefgh12345678")
     #expect(editor.hasUnsavedChanges(.discordScreenshot))
