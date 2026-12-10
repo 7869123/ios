@@ -309,6 +309,10 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                     Text("峰值 下载 " + megabits(caict.downloadPeakMbps) + " · 上传 " + megabits(caict.uploadPeakMbps) + " Mbps")
                     Text("出口 " + ip(caict.location.ip) + Self.place([caict.location.province, caict.location.city, caict.location.isp]))
                         .textSelection(.enabled)
+                    if caict.release != .released {
+                        Text("测速会话释放未确认，节点会在会话过期后自行回收。")
+                            .foregroundStyle(UtilityTheme.inkSecondary)
+                    }
                 }
                 .font(.footnote).foregroundStyle(UtilityTheme.ink)
                 Toggle("显示完整 IP", isOn: $showIP).font(.footnote)
@@ -579,13 +583,19 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                     let publicHost = visible.filter { $0.kind == .host }
                     let relay = visible.filter { $0.kind == .relay }
                     let hidden = candidates.filter(\.isMDNS).count
-                    let lan = candidates.filter { $0.kind == .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) }.count
+                    let lan = candidates.filter { $0.kind == .host && !$0.isMDNS && LeakAnalysis.isLocalNetwork($0.address) }.count
+                    let specialHost = candidates.filter {
+                        $0.kind == .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) && !LeakAnalysis.isLocalNetwork($0.address)
+                    }
                     let odd = candidates.filter { $0.kind != .host && !$0.isMDNS && !IPAddressText.isPublic($0.address) }
                     row("公网地址（经 STUN 反射）", value: addressList(reflexive.map(\.address), o))
                     row("公网地址（本机候选，网页可直接读到）", value: addressList(publicHost.map(\.address), o))
                     if !relay.isEmpty { row("中继地址", value: addressList(relay.map(\.address), o)) }
                     if !odd.isEmpty { row("非公网的反射 / 中继地址", value: addressList(odd.map(\.address), o)) }
                     row("本机地址", value: "用 mDNS 隐藏 \(hidden) 个，直接列出局域网地址 \(lan) 个")
+                    if !specialHost.isEmpty {
+                        row("其他非公网本机地址（无法比较）", value: addressList(specialHost.map(\.address), o))
+                    }
                     let reasons = LeakAnalysis.webRTCIncompleteReasons(o)
                     row("收集", value: reasons.isEmpty ? "已完成"
                         : "没有收集完整（" + reasons.joined(separator: "、") + "），以上是已取到的部分")

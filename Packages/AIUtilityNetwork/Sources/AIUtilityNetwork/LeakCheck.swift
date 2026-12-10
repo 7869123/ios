@@ -370,7 +370,7 @@ public enum LeakAnalysis {
     /// 192.168/16; IPv6 ::, ::1, link-local fe80::/10 (with or without a zone ID) and unique-local fc00::/7. Other
     /// non-public addresses (192.0.0/24, benchmarking 198.18/15, multicast, NAT64, a global address with a zone
     /// ID ...) are not explained by being local, so a host candidate with one is not skipped as a LAN address.
-    static func isLocalNetwork(_ address: String) -> Bool {
+    public static func isLocalNetwork(_ address: String) -> Bool {
         guard let parsed = IPAddressText.parse(address) else { return false }
         let b = parsed.literal.bytes
         if b.count == 4 {
