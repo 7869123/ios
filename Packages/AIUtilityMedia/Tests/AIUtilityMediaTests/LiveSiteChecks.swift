@@ -23,7 +23,9 @@ private let liveEnabled = ProcessInfo.processInfo.environment["AIUTILITY_LIVE_TE
 private func record(_ line: String) {
     guard let path = ProcessInfo.processInfo.environment["AIUTILITY_LIVE_REPORT"], !path.isEmpty else { return }
     let url = URL(fileURLWithPath: path)
-    let data = Data((line + "\n").utf8)
+    // One report line per check: error descriptions may contain newlines.
+    let single = line.split(whereSeparator: \.isNewline).joined(separator: " ")
+    let data = Data((single + "\n").utf8)
     if let handle = try? FileHandle(forWritingTo: url) {
         _ = try? handle.seekToEnd(); try? handle.write(contentsOf: data); try? handle.close()
     } else {
