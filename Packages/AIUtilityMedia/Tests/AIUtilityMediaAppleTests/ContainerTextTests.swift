@@ -46,10 +46,12 @@ struct ContainerTextTests {
         let comment: [UInt8] = [0xFF, 0xFE, 0x00, 0x07] + Array("hello".utf8)
         let scan2: [UInt8] = [0xFF, 0xDA, 0x00, 0x02, 0x44]
         let eoi: [UInt8] = [0xFF, 0xD9]
-        let jpeg = Data([0xFF, 0xD8] + app0 + scan1 + comment + scan2 + eoi)
+        let soi: [UInt8] = [0xFF, 0xD8]
+        let jpeg = Data([soi, app0, scan1, comment, scan2, eoi].joined())
         #expect(ContainerText.inspect(jpeg) == .found)
         let stripped = try #require(ContainerText.removingText(jpeg))
-        #expect(stripped == Data([0xFF, 0xD8] + app0 + scan1 + scan2 + eoi))
+        let expected = Data([soi, app0, scan1, scan2, eoi].joined())
+        #expect(stripped == expected)
         #expect(ContainerText.inspect(stripped) == .notFound)
     }
     @Test func incompleteOrTrailingContainersAreNeverCalledClean() {

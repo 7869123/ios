@@ -51,14 +51,15 @@ struct BoundedBodyTests {
         #expect(source.asked == 3)
     }
 
-    @Test func declaredLengthOverTheLimitIsRefusedBeforeReading() async {
+    @Test func declaredLengthOverTheLimitIsRefusedBeforeReading() async throws {
         let source = ChunkSource([Data(count: 1)])
         await #expect(throws: NetworkToolError.unexpectedResponse) {
             try await BoundedBody.collect(limit: 100, declaredLength: 101) { try await source.next() }
         }
         #expect(source.asked == 0)
         let fits = ChunkSource([Data(count: 100)])
-        #expect(try await BoundedBody.collect(limit: 100, declaredLength: 100) { try await fits.next() }.count == 100)
+        let collected = try await BoundedBody.collect(limit: 100, declaredLength: 100) { try await fits.next() }
+        #expect(collected.count == 100)
     }
 
     @Test(.timeLimit(.minutes(1))) func slowBodyEndsAtTheDeadline() async {
