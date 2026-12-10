@@ -79,10 +79,28 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
     var title: String { self == .cloudflare ? "Cloudflare" : "信通院" }
 }
 
-@MainActor @Observable final class SpeedTestModel {
-    /// The CAICT session interface rate-limits; consecutive tests closer than this are refused there.
-    static let caictInterval: TimeInterval = 30
+/// When the last CAICT test started, kept for the whole app rather than in one page's model: the CAICT session
+/// interface rate-limits the device, so leaving the speed-test page and coming back, or starting a test from a
+/// second window, must not reset the wait. Measured on the continuous clock (keeps counting while the device
+/// sleeps, unaffected by changes to the wall clock).
+@MainActor enum CAICTRateLimit {
+    /// Consecutive tests closer than this are refused by the interface.
+    static let interval: Duration = .seconds(30)
+    private static var lastStart: ContinuousClock.Instant?
 
+    /// Whole seconds still to wait before the next test may start; 0 when it may start now.
+    static func secondsToWait(now: ContinuousClock.Instant = .now) -> Int {
+        guard let lastStart else { return 0 }
+        let left = interval - (now - lastStart)
+        guard left > .zero else { return 0 }
+        let seconds = Double(left.components.seconds) + Double(left.components.attoseconds) / 1e18
+        return max(1, Int(seconds.rounded(.up)))
+    }
+
+    static func recordStart(now: ContinuousClock.Instant = .now) { lastStart = now }
+}
+
+@MainActor @Observable final class SpeedTestModel {
     private(set) var running = false
     private(set) var progress: SpeedTestProgress?
     private(set) var result: SpeedTestResult?
@@ -93,18 +111,19 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
     private(set) var caict: CAICTOutcome?
     private(set) var message: String?
     @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var lastCAICTStart: Date?
 
     func start(_ provider: SpeedProvider, maxBytes: Int64) {
         guard task == nil else { return }
-        if provider == .caict, let last = lastCAICTStart, Date().timeIntervalSince(last) < Self.caictInterval {
-            let wait = Int((Self.caictInterval - Date().timeIntervalSince(last)).rounded(.up))
-            message = "信通院接口限制测速频率，请 \(wait) 秒后再测。"
-            return
+        if provider == .caict {
+            let wait = CAICTRateLimit.secondsToWait()
+            if wait > 0 {
+                message = "信通院接口限制测速频率，请 \(wait) 秒后再测。"
+                return
+            }
         }
         running = true; progress = nil; result = nil; node = nil; caict = nil; message = nil
         self.provider = provider
-        if provider == .caict { lastCAICTStart = Date() }
+        if provider == .caict { CAICTRateLimit.recordStart() }
         let (stream, continuation) = AsyncStream.makeStream(of: SpeedTestProgress.self, bufferingPolicy: .bufferingNewest(1))
         task = Task {
             let updates = Task { for await update in stream { self.progress = update } }
@@ -460,14 +479,16 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
     }
     #endif
 
-    /// Every address that appears in the results, for masking.
+    /// Every address that appears in the results, for masking, both as observed and in the canonical form the
+    /// findings quote (`LeakAnalysis` compares and writes addresses canonically).
     var addresses: Set<String> {
         guard let o = observations else { return [] }
         var all = Set<String>()
         for case let observation? in o.egress.values { all.insert(observation.ip) }
         for case let endpoint? in o.stun.values { all.insert(endpoint.address) }
-        for case let answer? in o.dns.values { all.insert(answer.resolver) }
+        for case let answer? in o.dns.values { all.formUnion(answer.resolvers) }
         for candidate in o.webRTC ?? [] where !candidate.isMDNS { all.insert(candidate.address) }
+        for address in all { if let canonical = IPAddressText.canonical(address) { all.insert(canonical) } }
         return all
     }
 }
@@ -533,7 +554,7 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
                 }
                 .accessibilityElement(children: .combine)
             }
-            Text("「未发现异常」只在开着 VPN / 代理、UDP、DNS、IPv6 三项都取到可比较的结果并且一致时出现（UDP 包括 App 原生 STUN 和网页 WebRTC 给出的全部公网地址）；探测失败、超时或结果无法比较时显示「证据不足」。结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
+            Text("「未发现异常」只在开着 VPN / 代理、UDP、DNS、IPv6 三项都取到可比较的结果并且一致时出现（UDP 包括 App 原生 STUN 和网页 WebRTC 给出的全部公网地址）；探测失败、超时或结果无法比较时显示「证据不足」。标红的项目里，「已确认」指网页直接读到了出口以外的地址，「疑似」只是观测到的差异，多出口的 VPN / 代理或 VPN 自带的异地 DNS 也会这样。结论只根据这几项观测推断，不能证明没有其他泄漏途径；VPN 识别依据系统网络设置，App 自带的代理或路由器上的代理从这里看不到。")
                 .font(.caption2).foregroundStyle(UtilityTheme.inkSecondary)
         }
     }
@@ -606,15 +627,18 @@ enum SpeedProvider: String, CaseIterable, Identifiable {
         return unique.map { ip($0) + geo($0, o) }.joined(separator: "、")
     }
 
+    /// Every resolver that answered this name (several can), each with its geo.
     private func dnsText(_ answer: DNSWhoami.Answer?, _ o: LeakObservations) -> String {
         guard let answer else { return "无回应" }
-        var text = ip(answer.resolver) + geo(answer.resolver, o)
-        if let subnet = answer.clientSubnet { text += showIP ? " · ECS " + subnet : " · 转发了客户端网段" }
+        var text = answer.resolvers.map { ip($0) + geo($0, o) }.joined(separator: "、")
+        if !answer.clientSubnets.isEmpty {
+            text += showIP ? " · ECS " + answer.clientSubnets.joined(separator: "、") : " · 转发了客户端网段"
+        }
         return text
     }
 
     private func geo(_ address: String, _ o: LeakObservations) -> String {
-        guard let g = o.geo[address] else { return "" }
+        guard let g = o.geo[address] ?? IPAddressText.canonical(address).flatMap({ o.geo[$0] }) else { return "" }
         let parts = [g.countryCode ?? g.country, g.asn.map { "AS\($0)" }, g.organization].compactMap { $0 }
         return parts.isEmpty ? "" : " · " + parts.joined(separator: " ")
     }

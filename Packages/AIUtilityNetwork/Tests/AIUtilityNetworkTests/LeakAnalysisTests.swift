@@ -416,6 +416,246 @@ struct LeakAnalysisTests {
     }
 }
 
+/// Network review items N04–N06 and L04: one address in several texts, observed facts kept apart from
+/// suspected and confirmed exposure, partial region / network evidence, and split routing per address family.
+@Suite("Leak analysis evidence")
+struct LeakEvidenceTests {
+    /// A second exit of the same VPN (same network as `exitIP`, another country) and one with no geo at all.
+    private static let otherExit = "203.0.113.11"
+    private static let unknownExit = "203.0.113.12"
+    private static let sameNetworkGeo: [String: IPGeo] = geo.merging([
+        otherExit: IPGeo(ip: otherExit, countryCode: "CC", country: "Other", asn: 64500, organization: "Exit Hosting"),
+        "203.0.113.13": IPGeo(ip: "203.0.113.13", countryCode: "BB", country: "Exit", asn: 64500, organization: "Exit Hosting"),
+        "203.0.113.54": IPGeo(ip: "203.0.113.54", countryCode: "CC", country: "Other", asn: 64500, organization: "Exit Hosting"),
+    ]) { first, _ in first }
+
+    private func complete(egress observations: [EgressObservation.Source: EgressObservation?] = egress(exitIP, v6: "2001:db8::20"),
+                          stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate] = [],
+                          dns: [String: DNSWhoami.Answer?] = allDNS("203.0.113.53"), geo table: [String: IPGeo] = geo) -> LeakObservations {
+        LeakObservations(tunnel: vpn, egress: observations, stun: stun, webRTC: webRTC, dns: dns, geo: table)
+    }
+
+    private func finding(_ o: LeakObservations, _ kind: LeakFinding.Kind) -> LeakFinding? {
+        LeakAnalysis.findings(o).first { $0.kind == kind }
+    }
+
+    // MARK: N04 one address, several texts
+
+    @Test func equivalentIPv6TextsAreOneAddress() {
+        // Exit, STUN answer, WebRTC candidate and geo key all name 2001:db8::20, each written differently.
+        var stun = allSTUN(exitIP)
+        stun.updateValue(STUN.Endpoint(address: "2001:DB8:0:0:0:0:0:20", port: 5000), forKey: STUN.servers[1].name)
+        let host = ICECandidate("candidate:4 1 udp 2122194687 2001:db8:0::20 50003 typ host")
+        var table = geo
+        table["2001:DB8::0020"] = table.removeValue(forKey: "2001:db8::20")
+        let o = complete(egress: egress(exitIP, v6: "2001:0db8::0020"), stun: stun, webRTC: [host].compactMap { $0 }, geo: table)
+        let findings = LeakAnalysis.findings(o)
+        #expect(severities(findings, .webRTC) == [.clear])
+        #expect(severities(findings, .ipv6) == [.clear])
+        #expect(LeakAnalysis.verdict(o) == .clear)
+        #expect(LeakAnalysis.geoLookupAddresses(o).filter { $0.contains(":") } == ["2001:db8::20"])
+    }
+
+    @Test func equivalentResolverTextsAreOneResolver() {
+        let answer = DNSWhoami.answer(fromRecords: [["ns", "2001:DB8::53"], ["ns", "2001:db8:0:0::53"]])
+        #expect(answer?.resolvers == ["2001:db8::53"])
+    }
+
+    @Test func normalizationKeepsNonAddressesAndIsStable() {
+        let hidden = ICECandidate("candidate:6 1 udp 2122260223 4f1c6d7e-1111-2222-3333-444455556666.local 50005 typ host")
+        let o = complete(webRTC: [hidden].compactMap { $0 })
+        #expect(o.normalized().webRTC?.first?.address == "4f1c6d7e-1111-2222-3333-444455556666.local")
+        #expect(o.normalized().normalized() == o.normalized())
+    }
+
+    // MARK: N05 observed, suspected, confirmed
+
+    @Test func nativeOnlyDifferenceIsSuspectedNotConfirmed() {
+        let o = complete(stun: ["Cloudflare STUN": STUN.Endpoint(address: homeIP, port: 5000), "Google STUN": STUN.Endpoint(address: homeIP, port: 5001)])
+        let udp = finding(o, .webRTC)
+        #expect(udp?.severity == .warning)
+        #expect(udp?.confirmedExposure == false)
+        #expect(udp?.title == "UDP 疑似绕过 VPN / 代理")
+        #expect(udp?.detail.contains("疑似") == true)
+        #expect(udp?.detail.contains("已确认") == false)
+        let summary = LeakAnalysis.findings(o).first
+        #expect(summary?.title == "发现异常")
+        #expect(summary?.detail.contains("疑似异常：UDP / WebRTC") == true)
+        #expect(summary?.detail.contains("已确认") == false)
+        #expect(summary?.detail.contains("发现流量没有经过") == false)
+    }
+
+    @Test func addressThePageReadIsConfirmed() {
+        let reflexive = ICECandidate("candidate:1 1 udp 1677729535 \(homeIP) 50000 typ srflx raddr 0.0.0.0 rport 0")
+        let o = complete(webRTC: [reflexive].compactMap { $0 })
+        let udp = finding(o, .webRTC)
+        #expect(udp?.severity == .warning)
+        #expect(udp?.confirmedExposure == true)
+        #expect(udp?.title == "网页 WebRTC 可读到出口以外的地址")
+        #expect(udp?.detail.contains("已确认") == true)
+        #expect(LeakAnalysis.findings(o).first?.detail.contains("已确认") == true)
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
+    @Test func multiExitVPNSeenByTheWebIsClear() {
+        // Two exits of one VPN, in two countries: each probe saw one of them, so everything is explained.
+        var observations = egress(exitIP, v6: "2001:db8::20")
+        observations.updateValue(EgressObservation(source: .ipSB, ip: Self.otherExit, country: "CC", detail: nil), forKey: .ipSB)
+        var stun = allSTUN(exitIP)
+        stun.updateValue(STUN.Endpoint(address: Self.otherExit, port: 5000), forKey: STUN.servers[1].name)
+        let o = complete(egress: observations, stun: stun, dns: allDNS("203.0.113.54"), geo: Self.sameNetworkGeo)
+        #expect(LeakAnalysis.verdict(o) == .clear)
+        #expect(severities(LeakAnalysis.findings(o), .dns) == [.clear])
+    }
+
+    @Test func udpExitOnTheVPNsNetworkIsNotALeakButNotClear() {
+        // UDP left through another exit of the same network the web exit belongs to (not seen over HTTPS).
+        var stun = allSTUN(exitIP)
+        stun.updateValue(STUN.Endpoint(address: "203.0.113.13", port: 5000), forKey: STUN.servers[1].name)
+        let o = complete(stun: stun, geo: Self.sameNetworkGeo)
+        let udp = finding(o, .webRTC)
+        #expect(udp?.severity == .inconclusive)
+        #expect(udp?.detail.contains("同一 VPN / 代理的另一个出口") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func vpnsOwnResolverElsewhereIsNotALeakButNotClear() {
+        // The resolver is in another country, on the exit's network: likely the VPN's own DNS in another place.
+        let o = complete(dns: allDNS("203.0.113.54"), geo: Self.sameNetworkGeo)
+        let dns = finding(o, .dns)
+        #expect(dns?.severity == .inconclusive)
+        #expect(dns?.detail.contains("异地 DNS") == true)
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+    }
+
+    @Test func resolverElsewhereOnAnotherNetworkIsSuspected() {
+        let o = complete(dns: allDNS("198.51.100.53"))
+        let dns = finding(o, .dns)
+        #expect(dns?.severity == .warning)
+        #expect(dns?.title == "DNS 疑似泄漏")
+        #expect(dns?.confirmedExposure == false)
+        #expect(dns?.detail.contains("观测到") == true)
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
+    }
+
+    @Test func ipv6OnAnotherNetworkIsSuspected() {
+        let o = complete(egress: egress(exitIP, v6: "2001:db8::10"))
+        let ipv6 = finding(o, .ipv6)
+        #expect(ipv6?.severity == .warning)
+        #expect(ipv6?.title == "IPv6 疑似绕过 VPN / 代理")
+        #expect(ipv6?.confirmedExposure == false)
+    }
+
+    // MARK: N06 regions as codes, every reference exit complete
+
+    @Test func countryNamesAreNeverComparedWithCodes() {
+        // The exit's geo and service give only a country name: no comparable region, neither a leak nor clear.
+        var table = geo
+        table[exitIP] = IPGeo(ip: exitIP, countryCode: nil, country: "Exit Country", asn: 64500, organization: "Exit Hosting")
+        table["2001:db8::20"] = IPGeo(ip: "2001:db8::20", countryCode: nil, country: "Exit Country", asn: 64500, organization: "Exit Hosting")
+        let observations: [EgressObservation.Source: EgressObservation?] = [
+            .cloudflareDefault: EgressObservation(source: .cloudflareDefault, ip: exitIP, country: "XX", detail: nil),
+            .ipSB: EgressObservation(source: .ipSB, ip: exitIP, country: "Exit Country", detail: nil),
+            .cloudflareIPv6: EgressObservation(source: .cloudflareIPv6, ip: "2001:db8::20", country: nil, detail: nil),
+        ]
+        for resolver in ["198.51.100.53", "203.0.113.53"] {
+            let o = complete(egress: observations, dns: allDNS(resolver), geo: table)
+            #expect(severities(LeakAnalysis.findings(o), .dns) == [.inconclusive], "\(resolver)")
+            #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        }
+    }
+
+    @Test func lowerCaseCodesAreCodes() {
+        var table = geo
+        table["203.0.113.53"] = IPGeo(ip: "203.0.113.53", countryCode: "bb", country: nil, asn: 64500, organization: nil)
+        #expect(severities(LeakAnalysis.findings(complete(geo: table)), .dns) == [.clear])
+    }
+
+    @Test func exitWithoutRegionBlocksBothClearAndWarning() {
+        var observations = egress(exitIP, v6: "2001:db8::20")
+        observations.updateValue(EgressObservation(source: .ipSB, ip: Self.unknownExit, country: nil, detail: nil), forKey: .ipSB)
+        // Matching resolver: an exit with unknown region keeps DNS from being clear.
+        let matching = complete(egress: observations)
+        #expect(severities(LeakAnalysis.findings(matching), .dns) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(matching) != .clear)
+        // Resolver elsewhere: it may be in the unknown exit's region, so no definite warning either.
+        let elsewhere = complete(egress: observations, dns: allDNS("198.51.100.53"))
+        let dns = finding(elsewhere, .dns)
+        #expect(dns?.severity == .inconclusive)
+        #expect(dns?.detail.contains(Self.unknownExit) == true)
+    }
+
+    @Test func ipv6NeedsEveryIPv4ExitsNetwork() {
+        var observations = egress(exitIP, v6: "2001:db8::20")
+        observations.updateValue(EgressObservation(source: .ipSB, ip: Self.unknownExit, country: nil, detail: nil), forKey: .ipSB)
+        #expect(severities(LeakAnalysis.findings(complete(egress: observations)), .ipv6) == [.inconclusive])
+        observations.updateValue(EgressObservation(source: .cloudflareIPv6, ip: "2001:db8::10", country: nil, detail: nil), forKey: .cloudflareIPv6)
+        let other = finding(complete(egress: observations), .ipv6)
+        #expect(other?.severity == .inconclusive)
+        #expect(other?.detail.contains(Self.unknownExit) == true)
+    }
+
+    // MARK: L04 split routing per family
+
+    @Test func splitRoutingComparesOneFamily() {
+        // Domestic site over IPv6, foreign exits only IPv4: nothing to compare, no split-routing claim.
+        let v6Only = LeakObservations(tunnel: vpn, egress: egress(exitIP, domestic: "2001:db8::10"), geo: geo)
+        #expect(severities(LeakAnalysis.findings(v6Only), .splitRouting).isEmpty)
+        // Dual stack: the domestic IPv4 address is compared with the IPv4 exit only, and the detail says so.
+        let dual = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20", domestic: homeIP), geo: geo)
+        let split = finding(dual, .splitRouting)
+        #expect(split?.severity == .info)
+        #expect(split?.detail.contains("IPv4") == true)
+        #expect(split?.detail.contains(exitIP) == true)
+        #expect(split?.detail.contains("2001:db8::20") == false)
+        // Same IPv4 address at home and abroad while IPv6 differs: not split routing.
+        let same = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20", domestic: exitIP), geo: geo)
+        #expect(severities(LeakAnalysis.findings(same), .splitRouting).isEmpty)
+    }
+
+    // MARK: Stricter address classes never make a check clear
+
+    @Test func specialHostCandidatesAreNotSkippedAsLAN() {
+        // Non-public but not local-network addresses (benchmarking range, a global address with a zone ID): the page
+        // read them, nothing explains them, so UDP cannot be clear.
+        for address in ["198.18.0.1", "192.0.0.8", "2001:db8::5%en0"] {
+            let host = ICECandidate("candidate:3 1 udp 2122260223 \(address) 50002 typ host")
+            let o = complete(webRTC: [host].compactMap { $0 })
+            #expect(o.webRTC?.count == 1, "\(address)")
+            #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive], "\(address)")
+            #expect(LeakAnalysis.verdict(o) != .clear, "\(address)")
+        }
+        // Local-network host candidates (also link-local with a zone ID) stay the LAN check's.
+        for address in ["192.168.1.20", "100.64.0.9", "fe80::1%en0", "fd00::9"] {
+            let host = ICECandidate("candidate:3 1 udp 2122260223 \(address) 50002 typ host")
+            let o = complete(webRTC: [host].compactMap { $0 })
+            #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear, .info], "\(address)")
+            #expect(LeakAnalysis.verdict(o) == .clear, "\(address)")
+        }
+    }
+
+    @Test func exitRegionNeedsOneUsableCode() {
+        // No geo code for the exit: the services that saw it must agree on one code.
+        var table = geo
+        table[exitIP] = IPGeo(ip: exitIP, countryCode: nil, country: nil, asn: 64500, organization: "Exit Hosting")
+        func observations(_ first: String?, _ second: String?) -> [EgressObservation.Source: EgressObservation?] {
+            [.cloudflareDefault: EgressObservation(source: .cloudflareDefault, ip: exitIP, country: first, detail: nil),
+             .ipSB: EgressObservation(source: .ipSB, ip: exitIP, country: second, detail: nil),
+             .cloudflareIPv6: EgressObservation(source: .cloudflareIPv6, ip: "2001:db8::20", country: nil, detail: nil)]
+        }
+        let agreeing = complete(egress: observations("BB", "bb"), geo: table)
+        #expect(severities(LeakAnalysis.findings(agreeing), .dns) == [.clear])
+        let conflicting = complete(egress: observations("BB", "CC"), geo: table)
+        #expect(severities(LeakAnalysis.findings(conflicting), .dns) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(conflicting) == .inconclusive)
+        // A geo answer without a usable code ("XX": unknown) leaves the region unknown, whatever the services said.
+        table[exitIP] = IPGeo(ip: exitIP, countryCode: "XX", country: nil, asn: 64500, organization: "Exit Hosting")
+        let unknown = complete(egress: observations("BB", "BB"), geo: table)
+        #expect(severities(LeakAnalysis.findings(unknown), .dns) == [.inconclusive])
+        #expect(LeakAnalysis.verdict(unknown) == .inconclusive)
+    }
+}
+
 @Suite("WebRTC candidate collection")
 struct WebRTCCandidateCollectorTests {
     private static func line(_ n: Int) -> String {

@@ -25,40 +25,68 @@ public enum STUN {
     public static func randomTransactionID() -> [UInt8] { (0..<12).map { _ in UInt8.random(in: 0...255) } }
 
     /// The XOR-MAPPED-ADDRESS (or plain MAPPED-ADDRESS) of a Binding success response for this transaction.
+    /// The whole datagram is checked first: one complete message (declared length a multiple of 4 and exactly
+    /// what arrived, nothing after it), every attribute with its padding inside the message, a FINGERPRINT only
+    /// as the last attribute and matching the message, and an address attribute of exactly the size its family
+    /// needs. Anything else (a truncated, padded-out or corrupted answer) is not used.
     public static func mappedAddress(in data: Data, transactionID: [UInt8]) -> Endpoint? {
         let b = [UInt8](data)
         guard b.count >= 20, b[0] == 0x01, b[1] == 0x01 else { return nil } // Binding success response
         let length = Int(b[2]) << 8 | Int(b[3])
-        guard 20 + length <= b.count, Array(b[4..<8]) == withUnsafeBytes(of: magicCookie.bigEndian, { [UInt8]($0) }),
+        guard length % 4 == 0, 20 + length == b.count,
+              Array(b[4..<8]) == withUnsafeBytes(of: magicCookie.bigEndian, { [UInt8]($0) }),
               Array(b[8..<20]) == transactionID else { return nil }
-        var offset = 20, plain: Endpoint?
-        while offset + 4 <= 20 + length {
+        var offset = 20
+        var xorMapped: [UInt8]?, plainMapped: [UInt8]?
+        while offset < b.count {
+            guard offset + 4 <= b.count else { return nil }
             let type = Int(b[offset]) << 8 | Int(b[offset + 1])
             let size = Int(b[offset + 2]) << 8 | Int(b[offset + 3])
             let value = offset + 4
-            guard value + size <= 20 + length else { return nil }
-            if type == 0x0020, let endpoint = address(Array(b[value..<value + size]), xorWith: Array(b[4..<20])) { return endpoint }
-            if type == 0x0001 { plain = address(Array(b[value..<value + size]), xorWith: nil) }
-            offset = value + (size + 3) / 4 * 4 // attributes are padded to 4 bytes
+            let next = value + (size + 3) / 4 * 4 // attributes are padded to 4 bytes
+            guard next <= b.count else { return nil }
+            switch type {
+            case 0x0020: if xorMapped == nil { xorMapped = Array(b[value..<value + size]) }
+            case 0x0001: if plainMapped == nil { plainMapped = Array(b[value..<value + size]) }
+            case 0x8028:
+                // FINGERPRINT: last, 4 bytes, CRC-32 of everything before it XOR 0x5354554E (RFC 5389 15.5).
+                guard size == 4, next == b.count else { return nil }
+                let stated = UInt32(b[value]) << 24 | UInt32(b[value + 1]) << 16 | UInt32(b[value + 2]) << 8 | UInt32(b[value + 3])
+                guard stated == crc32(b[..<offset]) ^ 0x5354_554E else { return nil }
+            default: break
+            }
+            offset = next
         }
-        return plain
+        if let xorMapped { return address(xorMapped, xorWith: Array(b[4..<20])) }
+        if let plainMapped { return address(plainMapped, xorWith: nil) }
+        return nil
     }
 
+    /// An address attribute: reserved byte, family, port, then exactly 4 (IPv4) or 16 (IPv6) address bytes.
     private static func address(_ v: [UInt8], xorWith key: [UInt8]?) -> Endpoint? {
-        guard v.count >= 8 else { return nil }
+        guard v.count >= 4 else { return nil }
         var port = UInt16(v[2]) << 8 | UInt16(v[3])
         if let key { port ^= UInt16(key[0]) << 8 | UInt16(key[1]) }
+        let size: Int
         switch v[1] {
-        case 0x01:
-            let raw = (0..<4).map { v[4 + $0] ^ (key?[$0] ?? 0) }
-            return Endpoint(address: raw.map(String.init).joined(separator: "."), port: port)
-        case 0x02 where v.count >= 20:
-            let raw = (0..<16).map { v[4 + $0] ^ (key?[$0] ?? 0) }
-            let groups = stride(from: 0, to: 16, by: 2).map { String(UInt16(raw[$0]) << 8 | UInt16(raw[$0 + 1]), radix: 16) }
-            return Endpoint(address: compressed(groups), port: port)
-        default:
-            return nil
+        case 0x01: size = 4
+        case 0x02: size = 16
+        default: return nil
         }
+        guard v.count == 4 + size else { return nil }
+        let raw = (0..<size).map { v[4 + $0] ^ (key?[$0] ?? 0) }
+        guard let literal = IPLiteral(bytes: raw) else { return nil }
+        return Endpoint(address: literal.text, port: port)
+    }
+
+    /// CRC-32 (IEEE 802.3, reflected, as zlib computes it).
+    static func crc32(_ bytes: ArraySlice<UInt8>) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in bytes {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 { crc = crc & 1 == 1 ? (crc >> 1) ^ 0xEDB8_8320 : crc >> 1 }
+        }
+        return ~crc
     }
 
     /// RFC 5952-style text: the longest run of two or more zero groups becomes "::".

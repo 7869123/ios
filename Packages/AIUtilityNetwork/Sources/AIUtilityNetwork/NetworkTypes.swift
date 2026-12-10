@@ -36,34 +36,51 @@ public enum NetworkToolError: Error, Sendable, Equatable {
 public enum IPFamily: String, Sendable, Codable { case v4, v6 }
 
 public enum IPAddressText {
-    /// "v4" / "v6" for a literal address, nil for anything else (host names, mDNS ".local" names, garbage).
-    public static func family(_ text: String) -> IPFamily? {
-        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-        if parts.count == 4, parts.allSatisfy({ part in
-            !part.isEmpty && part.count <= 3 && part.allSatisfy(\.isASCII) && part.allSatisfy(\.isNumber) && (Int(part) ?? 256) <= 255
-        }) { return .v4 }
-        let hex = text.split(separator: "%").first.map(String.init) ?? text
-        if hex.contains(":"), hex.count <= 45,
-           hex.allSatisfy({ $0.isHexDigit || $0 == ":" || $0 == "." }), hex.components(separatedBy: "::").count <= 2 {
-            return .v6
+    /// A literal address parsed strictly into bytes (see `IPLiteral`), with the zone ID of an IPv6 address
+    /// ("fe80::1%en0": letters, digits, ".", "_", "-", at most 32) split off. nil for anything else.
+    static func parse(_ text: String) -> (literal: IPLiteral, zone: String?)? {
+        guard let percent = text.firstIndex(of: "%") else {
+            guard let literal = IPLiteral(text) else { return nil }
+            return (literal: literal, zone: nil)
         }
-        return nil
+        let zone = String(text[text.index(after: percent)...])
+        guard (1...32).contains(zone.utf8.count),
+              zone.utf8.allSatisfy({ (byte: UInt8) -> Bool in
+                  switch byte {
+                  case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2E, 0x5F, 0x2D: true
+                  default: false
+                  }
+              }),
+              let literal = IPLiteral(String(text[..<percent])), literal.family == .v6 else { return nil }
+        return (literal: literal, zone: zone)
     }
 
-    /// Private, loopback, link-local, CGNAT and unique-local addresses are not "public egress" addresses.
+    /// "v4" / "v6" for a literal address, nil for anything else (host names, mDNS ".local" names, garbage).
+    public static func family(_ text: String) -> IPFamily? { parse(text)?.literal.family }
+
+    /// The one text for an address however it was written: dotted quad, or RFC 5952 IPv6 (lower case, longest
+    /// zero run shortened, IPv4-mapped tail dotted), with the zone ID kept. "2001:DB8:0:0::1" and "2001:db8::1"
+    /// give the same result, so addresses are compared in this form. nil for anything that is not an address.
+    public static func canonical(_ text: String) -> String? {
+        guard let parsed = parse(text) else { return nil }
+        return parsed.literal.text + (parsed.zone.map { "%" + $0 } ?? "")
+    }
+
+    /// Whether the address can be an internet (egress) address, judged on its bytes. Not public: IPv4 0/8,
+    /// 10/8, 100.64/10 (CGNAT), 127/8, 169.254/16, 172.16/12, 192.0.0/24, 192.168/16, 198.18/15 and 224/3
+    /// (multicast, reserved, broadcast); IPv6 outside global unicast 2000::/3 (::, ::1, IPv4-mapped and
+    /// -compatible, NAT64, link-local, site-local, unique-local, multicast) and any address with a zone ID.
+    /// Documentation ranges (192.0.2/24, 198.51.100/24, 203.0.113/24, 2001:db8::/32) count as public here: they
+    /// never appear on the internet, and tests and review samples use them as stand-ins for public addresses.
     public static func isPublic(_ text: String) -> Bool {
-        switch family(text) {
-        case .v4:
-            let n = text.split(separator: ".").compactMap { Int($0) }
-            guard n.count == 4 else { return false }
-            return !(n[0] == 0 || n[0] == 10 || n[0] == 127 || n[0] >= 224 || (n[0] == 100 && (64...127).contains(n[1]))
-                     || (n[0] == 169 && n[1] == 254) || (n[0] == 172 && (16...31).contains(n[1])) || (n[0] == 192 && n[1] == 168))
-        case .v6:
-            let lower = text.lowercased()
-            return !(lower == "::1" || lower.hasPrefix("fe8") || lower.hasPrefix("fe9") || lower.hasPrefix("fea")
-                     || lower.hasPrefix("feb") || lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("::"))
-        case nil:
-            return false
+        guard let parsed = parse(text), parsed.zone == nil else { return false }
+        let b = parsed.literal.bytes
+        guard b.count == 4 else { return b[0] & 0xE0 == 0x20 }
+        switch (b[0], b[1], b[2]) {
+        case (0, _, _), (10, _, _), (127, _, _), (224...255, _, _): return false
+        case (100, 64...127, _), (169, 254, _), (172, 16...31, _), (192, 168, _): return false
+        case (192, 0, 0), (198, 18...19, _): return false
+        default: return true
         }
     }
 }
@@ -83,6 +100,12 @@ public struct IPLiteral: Sendable, Hashable {
             guard let bytes = Self.parseV4(utf8[...]) else { return nil }
             self.bytes = bytes
         }
+    }
+
+    /// From raw network-order bytes (4 for IPv4, 16 for IPv6), for example a STUN mapped address.
+    init?(bytes: [UInt8]) {
+        guard bytes.count == 4 || bytes.count == 16 else { return nil }
+        self.bytes = bytes
     }
 
     public var family: IPFamily { bytes.count == 4 ? .v4 : .v6 }
