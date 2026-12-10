@@ -5,6 +5,35 @@ import Testing
 let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZQAAAABJRU5ErkJggg==")!
 let mediaURL = URL(string: "https://media.example.org/file.png")!
 
+private func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)] }
+private func le32(_ value: Int) -> [UInt8] { le16(value & 0xffff) + le16((value >> 16) & 0xffff) }
+/// A structurally complete ZIP (one empty stored entry, its central directory record and the end record), so it passes
+/// the download's container check (2026-12-10). It is not a real Ugoira archive; the fake assembler never reads it.
+let fixtureZip: Data = {
+    let name = Array("000000.jpg".utf8)
+    var local: [UInt8] = [0x50, 0x4b, 0x03, 0x04]
+    local += le16(10) + le16(0) + le16(0) + le16(0) + le16(0)
+    local += le32(0) + le32(0) + le32(0)
+    local += le16(name.count) + le16(0) + name
+    var central: [UInt8] = [0x50, 0x4b, 0x01, 0x02]
+    central += le16(20) + le16(10) + le16(0) + le16(0) + le16(0) + le16(0)
+    central += le32(0) + le32(0) + le32(0)
+    central += le16(name.count) + le16(0) + le16(0) + le16(0) + le16(0)
+    central += le32(0) + le32(0) + name
+    var end: [UInt8] = [0x50, 0x4b, 0x05, 0x06]
+    end += le16(0) + le16(0) + le16(1) + le16(1)
+    end += le32(central.count) + le32(local.count) + le16(0)
+    return Data(local + central + end)
+}()
+/// The smallest structurally complete MP4: an `ftyp` box and an empty `moov` box (24 bytes).
+let fixtureMP4: Data = {
+    var bytes: [UInt8] = [0, 0, 0, 16]
+    bytes += Array("ftypisom".utf8)
+    bytes += [0, 0, 2, 0, 0, 0, 0, 8]
+    bytes += Array("moov".utf8)
+    return Data(bytes)
+}()
+
 final class TestClock: MediaClock, @unchecked Sendable {
     private let lock = NSLock()
     private var time: TimeInterval = 100
@@ -48,10 +77,11 @@ actor FixtureTransport: MediaTransport {
     private var callbacks: [@Sendable (Int64, Int64?) -> Void] = []
     private var payload: Data = png
     private var referers: [String?] = []
-    /// Full URL → (status, body, content type) for site API fixtures.
-    private var bodies: [String: (Int, Data, String)] = [:]
-    func setBody(_ url: String, status: Int = 200, data: Data, contentType: String = "application/json") {
-        bodies[url] = (status, data, contentType)
+    /// Full URL → (status, body, content type, extra response headers) for site API and media fixtures.
+    private var bodies: [String: (Int, Data, String, [String: String])] = [:]
+    func setBody(_ url: String, status: Int = 200, data: Data, contentType: String = "application/json",
+                 headers: [String: String] = [:]) {
+        bodies[url] = (status, data, contentType, headers)
     }
     func sentReferers() -> [String?] { referers }
     func downloadedURLs() -> [String] { downloads.map(\.absoluteString) }
@@ -71,7 +101,7 @@ actor FixtureTransport: MediaTransport {
         if let body = bodies[url.absoluteString] {
             guard body.1.count <= limits.bytes else { throw MediaError.resourceLimitExceeded }
             try body.1.write(to: destination)
-            return WireResponse(status: body.0, headers: ["content-type": body.2], finalURL: url)
+            return WireResponse(status: body.0, headers: body.3.merging(["content-type": body.2]) { _, type in type }, finalURL: url)
         }
         active += 1; peak = max(peak, active); defer { active -= 1 }
         let step = steps.isEmpty ? Step.success : steps.removeFirst()
@@ -137,6 +167,7 @@ final class FaultFiles: MediaFiles, @unchecked Sendable {
         if lock.withLock({ failedRemovals.contains(file.id) }) { throw MediaError.storageUnavailable }
         return try base.remove(file)
     }
+    func sweepStaging() { base.sweepStaging() }
 }
 
 struct FixtureResolver: MediaResolver {
@@ -179,7 +210,8 @@ struct Harness: Sendable {
         let configuration = try DownloadConfiguration(testRoot: root, policy: policy)
         store = FixtureManifestStore(); transport = FixtureTransport(steps); clock = TestClock()
         files = FaultFiles(base: try SandboxFiles(root: configuration.root, cache: configuration.cache))
-        let client = NetworkClient(policy: policy, transport: transport, validator: FixtureDestination(), clock: clock)
+        let client = NetworkClient(policy: policy, transport: transport, validator: FixtureDestination(), clock: clock,
+                                   scratch: configuration.cache.appendingPathComponent("metadata", isDirectory: true))
         let all: [any MediaResolver] = [DirectMediaResolver(client: client)] + resolvers + siteResolvers(sites, client: client)
         env = MediaEnvironment(repository: store, files: files, client: client,
             router: LinkRouter(resolvers: all, client: client), policy: policy, clock: clock, sources: Set(all.map(\.source)),

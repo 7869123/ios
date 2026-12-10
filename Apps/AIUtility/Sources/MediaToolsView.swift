@@ -129,7 +129,10 @@ struct MediaTool: Identifiable {
                     Button {
                         Task {
                             busy = true
-                            if await media.enqueue(link, keepUgoiraArchive: keepArchive) { link = "" }
+                            // The field stays editable while the link is added: clear it only if it still holds
+                            // what was submitted, so a second link typed or pasted meanwhile is kept.
+                            let submitted = link
+                            if await media.enqueue(submitted, keepUgoiraArchive: keepArchive), link == submitted { link = "" }
                             busy = false
                         }
                     } label: { Label("加入队列", systemImage: "plus.circle.fill") }
@@ -386,7 +389,8 @@ struct MediaTool: Identifiable {
     }
     static func stateText(_ state: DownloadState) -> String {
         switch state {
-        case .queued(let position): "排队中（第 \(position + 1) 位）"
+        // The module counts waiting tasks from 1; 0 is the task the queue has picked and is about to start.
+        case .queued(let position): position > 0 ? "排队中（第 \(position) 位）" : "即将开始"
         case .resolving: "解析中"
         case .running: "下载中"
         case .waitingToRetry(let attempt, _): "等待重试（第 \(attempt) 次）"

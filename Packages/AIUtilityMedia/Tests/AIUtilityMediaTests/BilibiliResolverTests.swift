@@ -84,11 +84,17 @@ struct BilibiliResolverTests {
         }
     }
 
-    @Test func videoIDParsing() {
+    @Test func videoIDParsing() throws {
         #expect(BilibiliResolver.videoID(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD/")!) == .bvid("BV1xx411c7mD"))
         #expect(BilibiliResolver.videoID(URL(string: "https://m.bilibili.com/video/av42")!) == .aid("42"))
         #expect(BilibiliResolver.videoID(URL(string: "https://www.bilibili.com/video/BVshort")!) == nil)
-        #expect(BilibiliResolver.requestedPart(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD?p=3")!) == 3)
-        #expect(BilibiliResolver.requestedPart(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD?p=0")!) == 1)
+        #expect(try BilibiliResolver.requestedPart(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD?p=3")!) == 3)
+        #expect(try BilibiliResolver.requestedPart(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD")!) == 1)
+        // A part that is named but cannot be used is an input error, not part 1 (review P2-09; was `== 1` for p=0).
+        for value in ["0", "-1", "abc", "", "1001", "2x"] {
+            #expect(throws: MediaError.invalidInput) {
+                try BilibiliResolver.requestedPart(URL(string: "https://www.bilibili.com/video/BV1xx411c7mD?p=\(value)")!)
+            }
+        }
     }
 }

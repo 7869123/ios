@@ -28,6 +28,19 @@ struct RequestContext: Sendable, Equatable {
     var referer: String?
     static let none = RequestContext(referer: nil)
 }
+/// Hosts a site serves media from (2026-12-10, review P2-10). Carried by the transfer plan's components, so the
+/// network layer checks every redirect hop of a download against the site's rule, not just the first address.
+enum MediaHosts: Sendable, Equatable {
+    case bilibiliVideo, pixivImage
+    case exact(String)
+    func allows(_ host: String) -> Bool {
+        switch self {
+        case .bilibiliVideo: BilibiliResolver.isVideoHost(host)
+        case .pixivImage: PixivResolver.isImageHost(host)
+        case .exact(let value): host == value
+        }
+    }
+}
 protocol MediaTransport: Sendable {
     func head(_ url: URL, context: RequestContext, limits: RequestLimits) async throws -> WireResponse
     func download(_ url: URL, context: RequestContext, to destination: URL, limits: RequestLimits,
@@ -168,46 +181,75 @@ actor NetworkClient {
     let transport: any MediaTransport
     let validator: any DestinationValidator
     let clock: any MediaClock
+    /// Folder for metadata responses while they are read (2026-12-10, review P3-07): production uses
+    /// `<Caches>/AIUtilityMedia/metadata`, emptied by `sweepScratch()` when the download manager starts.
+    nonisolated let scratch: URL
     private var last: [String: TimeInterval] = [:]
     private var count = 0
     private var deadline: TimeInterval = 0
-    /// Retry-After per origin (site, or host for direct links): one throttled site must not hold back the others.
+    /// Retry-After per origin (site, or host for direct links) and per host: one throttled site must not hold back
+    /// the others, and every later request to the same site or host waits (2026-12-10, review P2-12).
     private var notBefore: [String: TimeInterval] = [:]
-    init(policy: DownloadPolicy, transport: any MediaTransport, validator: any DestinationValidator, clock: any MediaClock) {
+    init(policy: DownloadPolicy, transport: any MediaTransport, validator: any DestinationValidator, clock: any MediaClock,
+         scratch: URL? = nil) {
         self.policy = policy; self.transport = transport; self.validator = validator; self.clock = clock
+        self.scratch = scratch ?? FileManager.default.temporaryDirectory
+            .appendingPathComponent("aiutility-media-" + UUID().uuidString, isDirectory: true)
     }
     func begin() { count = 0; deadline = clock.now() + policy.taskTimeout }
-    func headers(_ url: URL, context: RequestContext = .none) async throws -> WireResponse {
-        try await follow(url, context: context, destination: nil, limit: Int64(policy.maxMetadataBytes), progress: { _, _ in })
+    /// `site` is the logical site the request belongs to (API, CDN and page hosts of one site share its throttling);
+    /// nil derives it from the address (`URLSafety.source`, `.direct` → the host).
+    func headers(_ url: URL, context: RequestContext = .none, site: MediaSource? = nil) async throws -> WireResponse {
+        try await follow(url, context: context, hosts: nil, site: site, destination: nil,
+                         limit: Int64(policy.maxMetadataBytes), progress: { _, _ in })
     }
-    func download(_ url: URL, context: RequestContext = .none, to destination: URL, limit: Int64,
+    /// `hosts`: the site's media hosts; a redirect to any other host fails with `parsingChanged` (review P2-10).
+    func download(_ url: URL, context: RequestContext = .none, hosts: MediaHosts? = nil, site: MediaSource? = nil,
+                  to destination: URL, limit: Int64,
                   progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws -> WireResponse {
-        try await follow(url, context: context, destination: destination, limit: limit, progress: progress)
+        try await follow(url, context: context, hosts: hosts, site: site, destination: destination, limit: limit, progress: progress)
     }
-    /// Small JSON metadata request (site APIs), capped at `maxMetadataBytes`, kept in memory only.
-    func fetchJSON(_ url: URL, context: RequestContext = .none) async throws -> Data {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("aiutility-meta-\(UUID().uuidString)")
+    /// Small JSON metadata request (site APIs), capped at `maxMetadataBytes`. The body passes through one file in
+    /// `scratch` (removed right after it is read; a leftover from a crash goes at the next start) and is returned in memory.
+    func fetchJSON(_ url: URL, context: RequestContext = .none, site: MediaSource? = nil) async throws -> Data {
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let file = scratch.appendingPathComponent(Self.scratchPrefix + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
-        let response = try await follow(url, context: context, destination: file, limit: Int64(policy.maxMetadataBytes),
-                                        progress: { _, _ in })
+        let response = try await follow(url, context: context, hosts: nil, site: site, destination: file,
+                                        limit: Int64(policy.maxMetadataBytes), progress: { _, _ in })
         let type = response.header("content-type")?.lowercased() ?? ""
         guard type.contains("json") else { throw MediaError.parsingChanged }
         return try Data(contentsOf: file)
     }
-    private func follow(_ url: URL, context: RequestContext, destination: URL?, limit: Int64,
-                        progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws -> WireResponse {
+    static let scratchPrefix = "meta-"
+    /// Removes metadata files left by an earlier run (crash or termination while a request was open). Only called
+    /// while no request is running (download manager start).
+    nonisolated func sweepScratch() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: scratch.path) else { return }
+        for name in names where name.hasPrefix(Self.scratchPrefix) {
+            try? FileManager.default.removeItem(at: scratch.appendingPathComponent(name))
+        }
+    }
+    private func follow(_ url: URL, context: RequestContext, hosts: MediaHosts?, site: MediaSource?, destination: URL?,
+                        limit: Int64, progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws -> WireResponse {
         var current = url; var visited: Set<String> = []
-        let source = URLSafety.source(url) ?? .direct
-        let origin = source == .direct ? (url.host ?? "") : source.rawValue
+        let firstHost = url.host?.lowercased() ?? ""
+        let source = site ?? URLSafety.source(url) ?? .direct
+        let origin = source == .direct ? firstHost : source.rawValue
         for hop in 0...policy.maxRedirects {
             try Task.checkCancellation(); try URLSafety.validate(current)
+            let host = current.host?.lowercased() ?? ""
+            // The site's media rule holds for every hop, so a redirect cannot leave the site's media hosts.
+            if let hosts, !hosts.allows(host) { throw MediaError.parsingChanged }
+            // Site request fields (Referer) go only to the first host or to hosts the site's media rule allows.
+            let hopContext = (host == firstHost || hosts?.allows(host) == true) ? context : RequestContext.none
             let canonical = try URLSafety.canonical(current)
             guard visited.insert(canonical).inserted else { throw MediaError.invalidURL }
             try await validator.validate(current)
             // A conservative global cooldown also prevents signed CDN addresses resetting the source budget.
-            let keys = Set(["global", origin, current.host?.lowercased() ?? ""])
+            let keys = Set(["global", origin, host])
             let sourceDelay = keys.compactMap { last[$0] }.map { $0 + policy.minimumRequestInterval - clock.now() }.max() ?? 0
-            let throttle = (notBefore[origin] ?? 0) - clock.now()
+            let throttle = ([origin, host].compactMap { notBefore[$0] }.max() ?? 0) - clock.now()
             let delay = max(sourceDelay, throttle)
             let remaining = deadline - clock.now()
             guard remaining > max(0, delay), count < policy.maxRequestsPerTask else {
@@ -222,8 +264,8 @@ actor NetworkClient {
             let response: WireResponse
             if let destination {
                 if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-                response = try await transport.download(current, context: context, to: destination, limits: limits, progress: progress)
-            } else { response = try await transport.head(current, context: context, limits: limits) }
+                response = try await transport.download(current, context: hopContext, to: destination, limits: limits, progress: progress)
+            } else { response = try await transport.head(current, context: hopContext, limits: limits) }
             try Task.checkCancellation()
             guard clock.now() <= deadline else { throw MediaError.timeout }
             if [301,302,303,307,308].contains(response.status) {
@@ -231,14 +273,27 @@ actor NetworkClient {
                       let target = URL(string: location, relativeTo: current)?.absoluteURL else { throw MediaError.invalidURL }
                 current = target; continue
             }
-            if [429, 503, 504].contains(response.status), let delay = Self.retryAfter(response.header("retry-after")) {
-                notBefore[origin] = max(notBefore[origin] ?? 0, clock.now() + delay)
+            if let wait = Self.throttleDelay(response) {
+                let until = clock.now() + wait
+                for key in Set([origin, host]) { notBefore[key] = max(notBefore[key] ?? 0, until) }
             }
             try Self.validateStatus(response)
             return response
         }
         throw MediaError.invalidURL
     }
+    /// How long later requests to the same site and host wait after this response (2026-12-10, review P2-12): every
+    /// status classified as throttling (429, and 412 for Bilibili risk control) and a temporary failure (503, 504)
+    /// that states Retry-After. Throttling without Retry-After (Bilibili's 412 sends none) waits `fallbackThrottle`.
+    static func throttleDelay(_ response: WireResponse) -> TimeInterval? {
+        let stated = retryAfter(response.header("retry-after"))
+        switch response.status {
+        case 412, 429: return stated ?? fallbackThrottle
+        case 503, 504: return stated
+        default: return nil
+        }
+    }
+    static let fallbackThrottle: TimeInterval = 10
     static func validateStatus(_ response: WireResponse) throws {
         switch response.status {
         case 200: return

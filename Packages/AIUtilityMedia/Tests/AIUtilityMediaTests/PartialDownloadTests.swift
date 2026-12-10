@@ -193,7 +193,7 @@ struct PartialDownloadTests {
         let h = try Harness(steps: [.success, .fail(.notFound)], resolvers: [FixtureResolver(.pixiv, count: 2, ugoira: true)],
                             assembler: assembler)
         defer { try? h.cleanup() }
-        let zip = Data([0x50, 0x4b, 0x03, 0x04]) + Data(count: 60)
+        let zip = fixtureZip // Structurally complete: downloads are checked as whole ZIP files (2026-12-10).
         await h.transport.setPayload(zip)
         for path in ["/0.png", "/1.png"] {
             await h.transport.setHeader(path: path, status: 200, headers: ["content-type": "application/zip", "content-length": String(zip.count)])

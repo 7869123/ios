@@ -17,8 +17,8 @@ public struct LinkRouter: Sendable {
         do {
             try Task.checkCancellation(); try URLSafety.validate(url)
             var target = url
-            if ["b23.tv", "t.co"].contains(url.host?.lowercased() ?? ""), let client {
-                target = try await client.headers(url).finalURL
+            if URLSafety.isShortLink(url), let client {
+                target = try await client.headers(url, site: URLSafety.source(url)).finalURL
             }
             guard let source = source(for: target),
                   let resolver = resolvers.first(where: { $0.source == source && $0.canResolve(target) }) else { throw MediaError.unsupportedSource }
@@ -59,6 +59,9 @@ actor DirectMediaResolver: MediaResolver {
             let response = try await client.headers(url)
             guard URLSafety.source(response.finalURL) == .direct,
                   let format = MediaFormat.from(response.header("content-type")) else { throw MediaError.unsupportedSource }
+            // A ZIP is only ever a Pixiv Ugoira frame archive (assembled, never handed out as is); a plain ZIP link
+            // is not a supported media file (2026-12-10, review P3-16).
+            guard format != .zip else { throw MediaError.unsupportedFormat }
             let id = try MediaItemID(source: .direct, value: StableDigest.hex(try URLSafety.canonical(response.finalURL)))
             let variant = try MediaVariant(id: "original", kind: format.kind, qualityLabel: "Original",
                                            estimatedBytes: response.header("content-length").flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil },
@@ -102,6 +105,7 @@ enum MediaFormat: Equatable {
         switch self { case .jpeg: "jpg"; case .png: "png"; case .gif: "gif"; case .webp: "webp"; case .mp4: "mp4"
         case .mov: "mov"; case .webm: "webm"; case .mp3: "mp3"; case .wav: "wav"; case .ogg: "ogg"; case .zip: "zip" }
     }
+    /// `.zip` maps to `.ugoira`: ZIP is accepted only as a Ugoira frame archive, never as a direct link.
     var kind: MediaVariant.Kind {
         switch self { case .jpeg, .png, .gif, .webp: .image; case .mp4, .mov, .webm: .video; case .zip: .ugoira; default: .audio }
     }

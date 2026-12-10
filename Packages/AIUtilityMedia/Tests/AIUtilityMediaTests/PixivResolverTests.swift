@@ -109,7 +109,7 @@ struct PixivResolverTests {
          "frames":[{"file":"000000.jpg","delay":33},{"file":"000001.jpg","delay":67}]}}
         """))
         await h.transport.setBody("https://i.pximg.net/img-zip-ugoira/img/2024/01/01/00/00/00/100000009_ugoira1920x1080.zip",
-                                  data: Data([0x50, 0x4b, 0x03, 0x04]) + Data(count: 60), contentType: "application/zip")
+                                  data: fixtureZip, contentType: "application/zip")
         return h
     }
 

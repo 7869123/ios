@@ -11,8 +11,11 @@ struct MediaEnvironment: Sendable {
     var assembler: (any MediaAssembler)? = nil
     static func production(_ configuration: DownloadConfiguration) throws -> MediaEnvironment {
         let clock = SystemMediaClock()
+        // DNS preflight has its own deadline and returns on cancellation (review P2-13); metadata responses pass
+        // through a folder in Caches that is emptied at startup (review P3-07).
         let client = NetworkClient(policy: configuration.policy, transport: URLSessionMediaTransport(),
-                                   validator: PublicDNSValidator(), clock: clock)
+                                   validator: PublicDNSValidator(timeout: configuration.policy.requestTimeout), clock: clock,
+                                   scratch: configuration.cache.appendingPathComponent("metadata", isDirectory: true))
         let custom = configuration.resolvers.filter { $0.source != .direct }
         let builtIn = siteResolvers(configuration.sites, client: client)
             .filter { site in !custom.contains(where: { $0.source == site.source }) }
@@ -43,6 +46,9 @@ public actor DownloadManager {
     /// Ownership keys whose manifest records contradict each other (found at startup, see
     /// `MediaManifest.ownershipConflicts`): never retried, deleted or rolled back by the module, only exported.
     private var conflicts: Set<String> = []
+    /// Attempt folders whose cleanup failed after a successful download (review P3-04). Each is tried again whenever
+    /// the queue picks its next task and at shutdown; whatever is still left goes at the next start (`sweepStaging`).
+    private var staleStaging: [(id: DownloadID, attempt: UUID)] = []
 
     public init(configuration: DownloadConfiguration) async throws(MediaError) {
         do {
@@ -90,12 +96,14 @@ public actor DownloadManager {
             if !value.tasks[i].state.terminal {
                 // Runtime links are never persisted, so no restored row (running or still pending) can run
                 // until the user re-enters its link and retries. Ordinals are kept for display order.
-                value.tasks[i].state = .interrupted
+                value.tasks[i].state = .interrupted; value.tasks[i].updatedAt = Date()
                 // Caches only (each attempt uses a new folder): a leftover folder must not stop startup.
                 try? env.files.cleanup(value.tasks[i].id, attempt: value.tasks[i].attemptID)
             }
         }
         reconcileDeletions(&value, env: env)
+        // Nothing runs yet: attempt folders and metadata files left by an earlier run have no owner any more.
+        env.files.sweepStaging(); env.client.sweepScratch()
         for i in value.tasks.indices {
             let owner = value.ownership[value.tasks[i].id.rawValue.uuidString]
             if let listed = value.tasks[i].legacyFiles {
@@ -148,8 +156,9 @@ public actor DownloadManager {
     }
 
     public func capabilities() -> DownloadCapabilities {
+        // Reports what this manager can really deliver: Ugoira → GIF only with a platform assembler (review P3-01).
         DownloadCapabilities(sources: env.sources, supportsDownloadResume: false, supportsAllBilibiliParts: false,
-                             assemblies: ["passthrough"], localTools: [])
+                             assemblies: env.assembler == nil ? ["passthrough"] : ["passthrough", "ugoiraToGIF"], localTools: [])
     }
     public func enqueue(link: URL, selection: MediaSelection = .automatic,
                         options: SiteOptions = .init()) async throws(MediaError) -> EnqueueReceipt {
@@ -157,8 +166,10 @@ public actor DownloadManager {
             try Task.checkCancellation(); try URLSafety.validate(link)
             guard !closing else { throw MediaError.invalidState }
             let source = URLSafety.source(link) ?? .direct
-            // Content-specific Pixiv normalization waits until resolve distinguishes originals/Ugoira.
-            let effective = options.effective(source: source, ugoira: source == .pixiv)
+            // Content-specific Pixiv normalization waits until resolve distinguishes originals/Ugoira. A short link
+            // (b23.tv, t.co) may lead to any site, so it keeps every option until resolution (review P2-08): the same
+            // short link with another "keep archive" setting is a different task, never the earlier result.
+            let effective = URLSafety.isShortLink(link) ? options : options.effective(source: source, ugoira: source == .pixiv)
             let alias = StableDigest.hex(try URLSafety.canonical(link) + Self.selectionKey(selection) + Self.optionKey(effective))
             if let receipt = receipt(alias: alias) { return try admit(receipt, input: .link(link, selection)) }
             return try append(alias: alias, source: source, selection: selection, options: options, input: .link(link, selection))
@@ -295,6 +306,7 @@ public actor DownloadManager {
             do { var next = manifest; Self.reconcileDeletions(&next, env: env); try commit(next) }
             catch { throw Self.storageError(error) }
         }
+        pruneRuntime()
         blockingError = nil; broadcast(); schedule()
     }
     public func updates() -> AsyncStream<DownloadQueueSnapshot> {
@@ -338,8 +350,7 @@ public actor DownloadManager {
             task.state.terminal && task.journal == nil && !(keepingFiles && owners[task.id.rawValue.uuidString] != nil)
         }
         try commit(next)
-        let ids = Set(next.tasks.map(\.id)); inputs = inputs.filter { ids.contains($0.key) }
-        titles = titles.filter { ids.contains($0.key) }
+        pruneRuntime()
         broadcast()
     }
     public func deleteFiles(for id: DownloadID) async throws(MediaError) -> DeleteResult {
@@ -386,7 +397,7 @@ public actor DownloadManager {
         }
         do { try commit(next) }
         catch { blockingError = .storageUnavailable; broadcast(); throw .storageUnavailable }
-        inputs.removeValue(forKey: id); broadcast()
+        inputs.removeValue(forKey: id); pruneRuntime(); broadcast()
         return DeleteResult(id: id, deleted: deleted, alreadyMissing: missing, failed: failed)
     }
     public func fileURL(for file: DownloadedFile) async throws(MediaError) -> URL {
@@ -398,22 +409,58 @@ public actor DownloadManager {
         closing = true
         if let active { _ = cancel(active.id) }
         let task = worker; await task?.value
+        retryStaleStaging()
         guard blockingError == nil else { throw blockingError ?? .cleanupFailed }
         try commit(manifest)
         observers.values.forEach { $0.finish() }; observers.removeAll(); inputs.removeAll()
     }
 
+    /// Every state or part change of an existing task also moves its `updatedAt` (2026-12-10, review P3-02), so
+    /// completion, part commits and failures all carry the time they happened.
     private func commit(_ value: MediaManifest) throws(MediaError) {
         var value = value; value.revision = manifest.revision + 1
+        let previous = Dictionary(manifest.tasks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let now = Date()
+        for i in value.tasks.indices {
+            guard let old = previous[value.tasks[i].id] else { continue } // New rows carry their creation time.
+            if old.state != value.tasks[i].state || old.parts != value.tasks[i].parts { value.tasks[i].updatedAt = now }
+        }
         do { try env.repository.save(value); manifest = value }
         catch { throw Self.storageError(error) }
     }
-    private func snapshot() -> DownloadQueueSnapshot {
+    /// Memory-only data of tasks that no longer need it (review P3-03): links and titles of removed rows, and links
+    /// of duplicate or partly deleted rows (never continued: a re-entered link goes to the original or a new task).
+    /// Links of completed rows are dropped when they complete; failed, cancelled and interrupted rows keep theirs
+    /// for `retry`.
+    private func pruneRuntime() {
+        var states: [DownloadID: DownloadState] = [:]
+        for task in manifest.tasks { states[task.id] = task.state }
+        inputs = inputs.filter { entry in
+            guard let state = states[entry.key] else { return false }
+            if case .duplicate = state { return false }
+            if case .deletionIncomplete = state { return false }
+            return true
+        }
+        titles = titles.filter { states[$0.key] != nil }
+    }
+    /// Test seam: how many links and titles are held in memory.
+    func runtimeCounts() -> (inputs: Int, titles: Int) { (inputs.count, titles.count) }
+    /// Queue positions as shown (review P3-17), see `DownloadState`: waiting tasks from 1 in queue order; the task
+    /// already picked (`active`) but still queued shows 0.
+    static func numbered(_ tasks: [StoredTask], active: DownloadID?) -> [StoredTask] {
         var position = 0
-        let tasks = manifest.tasks.sorted { $0.ordinal < $1.ordinal }.map { task -> DownloadSnapshot in
+        return tasks.sorted { $0.ordinal < $1.ordinal }.map { task in
             var task = task
-            if case .queued = task.state { position += 1; task.state = .queued(position: position) }
-            return task.snapshot(revision: manifest.revision, title: titles[task.id], owner: manifest.ownership[task.id.rawValue.uuidString])
+            if case .queued = task.state {
+                if task.id == active { task.state = .queued(position: 0) }
+                else { position += 1; task.state = .queued(position: position) }
+            }
+            return task
+        }
+    }
+    private func snapshot() -> DownloadQueueSnapshot {
+        let tasks = Self.numbered(manifest.tasks, active: active?.id).map { task -> DownloadSnapshot in
+            task.snapshot(revision: manifest.revision, title: titles[task.id], owner: manifest.ownership[task.id.rawValue.uuidString])
         }
         let conflicted = conflicts.sorted().compactMap { key in UUID(uuidString: key).map { raw in DownloadID(rawValue: raw) } }
         return DownloadQueueSnapshot(revision: manifest.revision, tasks: tasks, activeID: active?.id, blockingError: blockingError,
@@ -421,10 +468,14 @@ public actor DownloadManager {
     }
     private func broadcast() { let value = snapshot(); observers.values.forEach { $0.yield(value) } }
     private func schedule() {
+        if worker == nil { retryStaleStaging() }
         guard !closing, worker == nil, blockingError == nil,
               let row = manifest.tasks.filter({ if case .queued = $0.state { true } else { false } }).min(by: { $0.ordinal < $1.ordinal }) else { return }
         active = (row.id, row.attemptID)
         worker = Task { await self.execute(row.id, attempt: row.attemptID) }
+    }
+    private func retryStaleStaging() {
+        staleStaging = staleStaging.filter { (try? env.files.cleanup($0.id, attempt: $0.attempt)) == nil }
     }
     private func isCurrent(_ id: DownloadID, _ attempt: UUID) -> Bool { active?.id == id && active?.attempt == attempt }
     private func setState(_ id: DownloadID, _ attempt: UUID, _ state: DownloadState) throws {
@@ -551,7 +602,8 @@ public actor DownloadManager {
                 return parts.contains { $0.key == unit.key && $0.version == version }
             }
         }) {
-            try setState(id, attempt, .duplicate(existing: other.id)); release(id); return
+            try setState(id, attempt, .duplicate(existing: other.id))
+            pruneRuntime(); release(id); return
         }
         let staging = try env.files.staging(id, attempt: attempt)
         var saved: [String: [DownloadedFile]] = [:]
@@ -581,17 +633,23 @@ public actor DownloadManager {
             var archives: [(url: URL, size: Int64)] = []
             for component in unit.components {
                 try Task.checkCancellation()
-                try env.files.checkSpace(env.policy.minimumFreeBytes + Self.expectedBytes(plan.variant, policy: env.policy))
+                let (required, overflow) = env.policy.minimumFreeBytes
+                    .addingReportingOverflow(Self.expectedBytes(plan.variant, policy: env.policy))
+                guard !overflow else { throw MediaError.resourceLimitExceeded } // Review P3-05; validate() bounds it too.
+                try env.files.checkSpace(required)
                 try setState(id, attempt, .running(DownloadProgress(attemptID: attempt, phase: .transfer, bytesWritten: written, totalBytes: nil)))
                 let part = staging.appendingPathComponent(UUID().uuidString + ".part")
                 let base = written
-                let response = try await env.client.download(component.requestURL(), context: component.requestContext(), to: part,
+                let response = try await transfer(component, site: plan.itemID.source, to: part,
                     limit: min(env.policy.maxFileBytes, env.policy.maxTaskBytes - written)) { [weak self] bytes, total in
                         Task { await self?.progress(id, attempt: attempt, bytes: base + bytes, total: components == 1 ? total : nil) }
                     }
                 try Task.checkCancellation()
                 let expected = plan.assembly == .passthrough ? plan.variant : Self.archiveVariant
                 let size = try env.files.inspect(part, response: response, variant: expected, policy: env.policy)
+                // A size the site's API stated is enforced only when the transfer itself declares the same total
+                // (review P2-11); otherwise the response's own Content-Length check above is what counts.
+                if Self.statedSizeMismatch(component.statedBytes, size: size, response: response) { throw MediaError.integrityMismatch }
                 written += size
                 guard written <= env.policy.maxTaskBytes else { throw MediaError.resourceLimitExceeded }
                 if plan.assembly == .passthrough {
@@ -656,9 +714,48 @@ public actor DownloadManager {
             next.tasks[index].legacyFiles = nil
             try commit(next); broadcast()
         }
-        // Part folders were moved out; only the emptied attempt folder is left in Caches.
-        try? env.files.cleanup(id, attempt: attempt)
+        // Part folders were moved out; only the emptied attempt folder is left in Caches. A failed cleanup does not
+        // undo the completed download; it is retried later (review P3-04).
+        do { try env.files.cleanup(id, attempt: attempt) } catch { staleStaging.append((id, attempt)) }
         inputs.removeValue(forKey: id); release(id)
+    }
+    /// Downloads one component, trying the site's alternate addresses (Bilibili backup CDNs) in order when a transfer
+    /// fails in a way specific to that address (review P3-08). Every address keeps the site's host rule and throttling.
+    private func transfer(_ component: MediaComponent, site: MediaSource, to part: URL, limit: Int64,
+                          progress: @escaping @Sendable (Int64, Int64?) -> Void) async throws -> WireResponse {
+        let addresses = [component.requestURL()] + component.alternateURLs()
+        var index = 0
+        while true {
+            do {
+                return try await env.client.download(addresses[index], context: component.requestContext(),
+                                                     hosts: component.allowedHosts(), site: site, to: part, limit: limit, progress: progress)
+            } catch {
+                let failure = MediaError.safe(error)
+                index += 1
+                guard index < addresses.count, !Task.isCancelled, Self.triesNextAddress(failure) else { throw failure }
+            }
+        }
+    }
+    /// True only when the site's stated size is confirmed by the HTTP response (same Content-Length, or the same
+    /// Content-Range total) and the file differs from it. A stated size the response contradicts or does not declare
+    /// never fails the download: the API's number is unverified against the live site (review P2-11).
+    static func statedSizeMismatch(_ stated: Int64?, size: Int64, response: WireResponse) -> Bool {
+        guard let stated, let declared = declaredTotal(response), declared == stated else { return false }
+        return size != stated
+    }
+    /// The full length the response declares: Content-Length, else the total of a Content-Range ("bytes 0-99/100").
+    static func declaredTotal(_ response: WireResponse) -> Int64? {
+        if let length = response.header("content-length").flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }),
+           length > 0 { return length }
+        guard let range = response.header("content-range"), let slash = range.lastIndex(of: "/") else { return nil }
+        return Int64(range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)).flatMap { $0 > 0 ? $0 : nil }
+    }
+    /// Failures of one CDN address; throttling, cancellation, limits and storage errors end the attempt as before.
+    static func triesNextAddress(_ error: MediaError) -> Bool {
+        switch error {
+        case .network, .timeout, .notFound, .accessRestricted(.permission), .parsingChanged, .unsupportedFormat: true
+        default: false
+        }
     }
     /// Saved/retried unit of a task. Passthrough plans give one part per component (one file each); an assembled plan
     /// (Ugoira) is a single part, because the GIF needs all of its frame archives.

@@ -101,7 +101,7 @@ struct LiveSiteChecks {
             let client = await liveClient()
             let ranking = try await SiteJSON.fetch(PixivRanking.self,
                 URL(string: "https://www.pixiv.net/ranking.php?mode=daily&content=illust&format=json&p=1")!,
-                client: client, context: RequestContext(referer: PixivResolver.referer))
+                client: client, context: RequestContext(referer: PixivResolver.referer), site: .pixiv)
             guard let first = ranking.contents.first else { throw MediaError.parsingChanged }
             let resolver = PixivResolver(client: client)
             let items = try await resolver.resolve(URL(string: "https://www.pixiv.net/artworks/\(first.illust_id)")!)
@@ -118,7 +118,7 @@ struct LiveSiteChecks {
             let client = await liveClient()
             let ranking = try await SiteJSON.fetch(PixivRanking.self,
                 URL(string: "https://www.pixiv.net/ranking.php?mode=daily&content=ugoira&format=json&p=1")!,
-                client: client, context: RequestContext(referer: PixivResolver.referer))
+                client: client, context: RequestContext(referer: PixivResolver.referer), site: .pixiv)
             guard let first = ranking.contents.first else { throw MediaError.parsingChanged }
             let resolver = PixivResolver(client: client)
             let items = try await resolver.resolve(URL(string: "https://www.pixiv.net/artworks/\(first.illust_id)")!)

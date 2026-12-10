@@ -70,7 +70,7 @@ actor PixivResolver: MediaResolver {
         guard let id = Self.artworkID(url) else { throw .unsupportedSource }
         let context = RequestContext(referer: Self.referer)
         let base = "https://www.pixiv.net/ajax/illust/" + id
-        let envelope = try await SiteJSON.fetch(Envelope<Illust>.self, URL(string: base)!, client: client, context: context)
+        let envelope = try await SiteJSON.fetch(Envelope<Illust>.self, URL(string: base)!, client: client, context: context, site: .pixiv)
         guard !envelope.error, let illust = envelope.body else { throw .notFound }
         guard illust.illustId == id else { throw .parsingChanged }
         if (illust.xRestrict ?? 0) > 0 { throw .requiresLogin }
@@ -80,7 +80,7 @@ actor PixivResolver: MediaResolver {
 
         if illust.illustType == 2 {
             let meta = try await SiteJSON.fetch(Envelope<UgoiraMeta>.self, URL(string: base + "/ugoira_meta")!,
-                                                client: client, context: context)
+                                                client: client, context: context, site: .pixiv)
             guard !meta.error, let body = meta.body else { throw .requiresLogin }
             guard !body.frames.isEmpty, body.frames.allSatisfy({ $0.delay > 0 }) else { throw .parsingChanged }
             let archive = try SiteJSON.url(body.originalSrc, hosts: Self.isImageHost)
@@ -101,7 +101,7 @@ actor PixivResolver: MediaResolver {
             guard let original = illust.urls?.original else { throw .requiresLogin }
             pages = [(try SiteJSON.url(original, hosts: Self.isImageHost), illust.width, illust.height)]
         } else {
-            let list = try await SiteJSON.fetch(Envelope<[Page]>.self, URL(string: base + "/pages")!, client: client, context: context)
+            let list = try await SiteJSON.fetch(Envelope<[Page]>.self, URL(string: base + "/pages")!, client: client, context: context, site: .pixiv)
             guard !list.error, let body = list.body else { throw .requiresLogin }
             guard body.count == illust.pageCount else { throw .parsingChanged }
             for page in body {
@@ -128,7 +128,7 @@ actor PixivResolver: MediaResolver {
         }
         let component = try MediaComponent(id: variant.kind == .ugoira ? "archive" : "file", url: url,
                                            context: RequestContext(referer: Self.referer),
-                                           contentVersion: Self.contentVersion(url))
+                                           contentVersion: Self.contentVersion(url), hosts: .pixivImage)
         if variant.kind == .ugoira {
             return try MediaTransferPlan(itemID: item.id, variant: variant,
                                          effectiveOptions: options.effective(source: .pixiv, ugoira: true), components: [component],

@@ -176,17 +176,37 @@ public struct MediaComponent: Sendable, CustomStringConvertible, CustomDebugStri
     /// only by resolvers that know such an identifier. A saved part is reused, and a task deduplicated, only when every
     /// component has one and it is unchanged; the request address, dimensions and stated size alone never prove that.
     public let contentVersion: String?
+    /// Hosts the site serves this component from (2026-12-10, review P2-10): every redirect hop must stay on them.
+    private let hosts: MediaHosts?
+    /// Other addresses of the same bytes the site listed (Bilibili backup CDNs), tried in order within one attempt
+    /// when the address before them fails to transfer (review P3-08). At most `maxAlternates`.
+    private let alternates: [URL]
+    /// Byte count the site's API stated for this component (Bilibili `durl.size`; review P2-11), nil when none.
+    /// Not verified against the live site, so on its own it never fails a download: it is enforced only when the HTTP
+    /// response itself declares the same total (`DownloadManager.statedSizeMismatch`).
+    let statedBytes: Int64?
+    static let maxAlternates = 2
     public init(id: String, url: URL, contentVersion: String? = nil) throws(MediaError) {
         try self.init(id: id, url: url, context: .none, contentVersion: contentVersion)
     }
-    init(id: String, url: URL, context: RequestContext, contentVersion: String? = nil) throws(MediaError) {
+    init(id: String, url: URL, context: RequestContext, contentVersion: String? = nil, hosts: MediaHosts? = nil,
+         alternates: [URL] = [], statedBytes: Int64? = nil) throws(MediaError) {
         try URLSafety.validate(url)
-        guard !id.isEmpty, id.count <= 128 else { throw .invalidInput }
+        guard !id.isEmpty, id.count <= 128, alternates.count <= Self.maxAlternates, statedBytes.map({ $0 > 0 }) ?? true else {
+            throw .invalidInput
+        }
         if let contentVersion { guard !contentVersion.isEmpty, contentVersion.count <= 256 else { throw .invalidInput } }
+        for address in [url] + alternates {
+            try URLSafety.validate(address)
+            if let hosts { guard hosts.allows(address.host?.lowercased() ?? "") else { throw .invalidInput } }
+        }
         self.id = id; self.url = url; self.context = context; self.contentVersion = contentVersion
+        self.hosts = hosts; self.alternates = alternates; self.statedBytes = statedBytes
     }
     func requestURL() -> URL { url }
     func requestContext() -> RequestContext { context }
+    func allowedHosts() -> MediaHosts? { hosts }
+    func alternateURLs() -> [URL] { alternates }
     public var description: String { "MediaComponent([redacted])" }
     public var debugDescription: String { description }
     public var customMirror: Mirror { Mirror(self, children: ["request": "[redacted]"]) }
@@ -241,6 +261,9 @@ public struct DownloadedFile: Codable, Sendable, Hashable, Identifiable {
         self.bytes = bytes; self.kind = kind; self.fileIdentity = fileIdentity
     }
 }
+/// `queued(position:)` (2026-12-10, review P3-17): the place among tasks waiting to start, 1 for the next one, in
+/// queue order; 0 for the task the queue has already picked (`DownloadQueueSnapshot.activeID`) but not yet started.
+/// The UI shows the number as it is.
 public enum DownloadState: Codable, Sendable, Equatable {
     case queued(position: Int), resolving, running(DownloadProgress), waitingToRetry(attempt: Int, delay: TimeInterval)
     case processing(DownloadProgress), committing, cancelling, interrupted
@@ -376,13 +399,16 @@ public struct DownloadPolicy: Sendable {
         self.maxFileBytes = maxFileBytes; self.maxTaskBytes = maxTaskBytes; self.minimumFreeBytes = minimumFreeBytes
         self.maxMetadataBytes = maxMetadataBytes; self.maxRequestsPerTask = maxRequestsPerTask
     }
+    /// Upper bound of `minimumFreeBytes` (1 TiB, review P3-05): added to a file's expected size (at most
+    /// `maxFileBytes`, 8 GiB) before the free-space check, the sum stays far inside Int64.
+    static let maxMinimumFreeBytes: Int64 = 1_099_511_627_776
     func validate() throws(MediaError) {
         guard requestTimeout.isFinite, requestTimeout > 0, requestTimeout <= 300,
               taskTimeout.isFinite, taskTimeout > 0, taskTimeout <= 7200,
               minimumRequestInterval.isFinite, minimumRequestInterval >= 0, minimumRequestInterval <= 300,
               (0...5).contains(maxRetries), (0...10).contains(maxRedirects), (1...64).contains(maxOutputs),
               maxFileBytes > 0, maxFileBytes <= 8_589_934_592, maxTaskBytes >= maxFileBytes,
-              maxTaskBytes <= 34_359_738_368, minimumFreeBytes >= 0,
+              maxTaskBytes <= 34_359_738_368, minimumFreeBytes >= 0, minimumFreeBytes <= Self.maxMinimumFreeBytes,
               (1...4_194_304).contains(maxMetadataBytes), (1...1024).contains(maxRequestsPerTask) else { throw .invalidInput }
     }
 }

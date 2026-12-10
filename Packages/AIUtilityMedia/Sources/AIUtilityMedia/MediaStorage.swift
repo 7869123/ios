@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct StoredTask: Codable, Sendable {
     let id: DownloadID
@@ -118,6 +123,8 @@ protocol MediaFiles: Sendable {
     func publish(_ staging: URL, files: [DownloadedFile]) throws
     func locate(_ file: DownloadedFile) throws -> URL
     func remove(_ file: DownloadedFile) throws -> Bool
+    /// Startup only, while nothing runs: removes attempt folders left in Caches by an earlier run.
+    func sweepStaging()
 }
 
 /// Serial calls from DownloadManager; an atomic complete manifest is the transaction boundary.
@@ -220,7 +227,24 @@ struct SandboxFiles: MediaFiles {
         }
         let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
         guard format.matches(try handle.read(upToCount: 64) ?? Data()) else { throw MediaError.integrityMismatch }
+        // A matching signature does not prove the file is whole: truncated containers are refused (review P2-11).
+        guard try format.isStructurallyComplete(url, size: size) else { throw MediaError.integrityMismatch }
         return size
+    }
+    /// Attempt folders are named `<task>-<attempt>` (two UUIDs). One left behind (a cleanup that failed, a crash)
+    /// has no other record; at startup nothing runs, so every such folder is removed. Other entries are left alone.
+    func sweepStaging() {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: cache.path) else { return }
+        for name in names where Self.isAttemptFolder(name) {
+            let path = cache.appendingPathComponent(name, isDirectory: true)
+            guard (try? Self.noLinks(path)) != nil else { continue }
+            try? FileManager.default.removeItem(at: path)
+        }
+    }
+    static func isAttemptFolder(_ name: String) -> Bool {
+        guard name.utf8.count == 73 else { return false }
+        let task = name.prefix(36), separator = name.dropFirst(36).prefix(1), attempt = name.suffix(36)
+        return separator == "-" && UUID(uuidString: String(task)) != nil && UUID(uuidString: String(attempt)) != nil
     }
     func publish(_ staging: URL, files: [DownloadedFile]) throws {
         guard let first = files.first else { throw MediaError.invalidInput }
@@ -268,7 +292,15 @@ struct SandboxFiles: MediaFiles {
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         _ = try locate(file) // Refuse to delete a replaced/non-owned file.
         try FileManager.default.removeItem(at: url)
+        Self.pruneEmptyFolders(above: url)
         return true
+    }
+    /// After a file is removed, its part folder and then its task folder (`outputs/<task>/<part>/`, both checked UUID
+    /// names) go too once empty (2026-12-10, review P3-06). rmdir never removes a folder that still holds anything.
+    private static func pruneEmptyFolders(above file: URL) {
+        let part = file.deletingLastPathComponent()
+        guard rmdir(part.path) == 0 else { return }
+        _ = rmdir(part.deletingLastPathComponent().path)
     }
 }
 

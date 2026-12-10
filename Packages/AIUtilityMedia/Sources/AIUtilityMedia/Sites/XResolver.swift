@@ -86,7 +86,7 @@ actor XResolver: MediaResolver {
         urls = [:]
         guard let id = Self.statusID(url), let token = Self.token(for: id) else { throw .unsupportedSource }
         let endpoint = URL(string: "https://cdn.syndication.twimg.com/tweet-result?id=\(id)&lang=en&token=\(token)")!
-        let tweet = try await SiteJSON.fetch(Tweet.self, endpoint, client: client, context: .none)
+        let tweet = try await SiteJSON.fetch(Tweet.self, endpoint, client: client, context: .none, site: .x)
         if tweet.__typename == "TweetTombstone" { throw .accessRestricted(.permission) }
         guard let returned = tweet.id_str else { throw .notFound }
         guard returned == id else { throw .parsingChanged }
@@ -139,7 +139,9 @@ actor XResolver: MediaResolver {
             throw .invalidSelection
         }
         return try MediaTransferPlan(itemID: item.id, variant: variant, effectiveOptions: options.effective(source: .x),
-                                     components: [try MediaComponent(id: "file", url: url, contentVersion: Self.photoVersion(url))])
+                                     components: [try MediaComponent(id: "file", url: url, context: .none,
+                                                                      contentVersion: Self.photoVersion(url),
+                                                                      hosts: .exact(url.host?.lowercased() ?? ""))])
     }
 
     /// Trusted content version of a photo (2026-12-09): X names each uploaded photo once (`/media/NAME`) and a

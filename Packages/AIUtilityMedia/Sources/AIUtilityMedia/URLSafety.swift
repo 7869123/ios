@@ -28,6 +28,9 @@ enum URLSafety {
         guard let value = c.string else { throw .invalidURL }
         return value
     }
+    /// Short-link hosts whose real site is known only after their redirect is followed (b23.tv, t.co).
+    static let shortLinkHosts: Set<String> = ["b23.tv", "t.co"]
+    static func isShortLink(_ url: URL) -> Bool { shortLinkHosts.contains(url.host?.lowercased() ?? "") }
     static func source(_ url: URL) -> MediaSource? {
         guard (try? validate(url)) != nil, let host = url.host?.lowercased() else { return nil }
         let path = url.path
@@ -68,35 +71,78 @@ enum URLSafety {
 
 protocol DestinationValidator: Sendable { func validate(_ url: URL) async throws }
 struct PublicDNSValidator: DestinationValidator {
+    /// Own deadline of one lookup (production: the request timeout).
+    let timeout: TimeInterval
+    /// The blocking system lookup (numeric addresses of a host); replaceable in tests.
+    let resolve: @Sendable (String) -> [String]
+    init(timeout: TimeInterval = 30, resolve: @escaping @Sendable (String) -> [String] = { PublicDNSValidator.systemLookup($0) }) {
+        self.timeout = timeout; self.resolve = resolve
+    }
     func validate(_ url: URL) async throws {
         try URLSafety.validate(url)
         guard let host = url.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")) else { throw MediaError.invalidURL }
-        // getaddrinfo owns no URLSession state. The queue still waits for this bounded OS lookup on cancellation.
-        let addresses: [String] = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                var result: UnsafeMutablePointer<addrinfo>?
-                guard getaddrinfo(host, nil, nil, &result) == 0, let first = result else {
-                    continuation.resume(returning: []); return
-                }
-                defer { freeaddrinfo(first) }
-                var values: [String] = [], cursor: UnsafeMutablePointer<addrinfo>? = first
-                while let entry = cursor {
-                    var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    let capacity = socklen_t(buffer.count)
-                    if let address = entry.pointee.ai_addr,
-                       getnameinfo(address, entry.pointee.ai_addrlen, &buffer, capacity, nil, 0, NI_NUMERICHOST) == 0 {
-                        let value = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
-                        values.append(String(decoding: value, as: UTF8.self))
-                    }
-                    cursor = entry.pointee.ai_next
-                }
-                continuation.resume(returning: values)
-            }
-        }
+        let addresses = try await Self.lookup(host, timeout: timeout, resolve: resolve)
         try Task.checkCancellation()
         guard !addresses.isEmpty else { throw MediaError.network }
         guard addresses.allSatisfy(URLSafety.publicAddress) else { throw MediaError.invalidURL }
         // URLSession performs a subsequent lookup: this preflight does not pin DNS or defeat rebinding.
+    }
+    /// getaddrinfo cannot be cancelled. The lookup runs on a system queue, and this call returns at whichever comes
+    /// first: its result, `timeout` (`MediaError.timeout`) or task cancellation (2026-12-10, review P2-13), so a stalled
+    /// lookup never holds the download queue past the task deadline. A lookup still running afterwards finishes on
+    /// its own and its result is dropped; it owns no file, session or queue state.
+    static func lookup(_ host: String, timeout: TimeInterval,
+                       resolve: @escaping @Sendable (String) -> [String]) async throws -> [String] {
+        try Task.checkCancellation()
+        let handoff = LookupHandoff()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String], any Error>) in
+                handoff.install(continuation)
+                DispatchQueue.global(qos: .utility).async { handoff.finish(.success(resolve(host))) }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(0.001, min(timeout, 300))) {
+                    handoff.finish(.failure(MediaError.timeout))
+                }
+            }
+        } onCancel: { handoff.finish(.failure(CancellationError())) }
+    }
+    static func systemLookup(_ host: String) -> [String] {
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, nil, &result) == 0, let first = result else { return [] }
+        defer { freeaddrinfo(first) }
+        var values: [String] = [], cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let entry = cursor {
+            var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let capacity = socklen_t(buffer.count)
+            if let address = entry.pointee.ai_addr,
+               getnameinfo(address, entry.pointee.ai_addrlen, &buffer, capacity, nil, 0, NI_NUMERICHOST) == 0 {
+                let value = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+                values.append(String(decoding: value, as: UTF8.self))
+            }
+            cursor = entry.pointee.ai_next
+        }
+        return values
+    }
+}
+/// Hands one lookup outcome to its waiting continuation exactly once: the first of result, timeout and cancellation
+/// wins, later ones are ignored. An outcome that arrives before the continuation is installed is kept for it.
+private final class LookupHandoff: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<[String], any Error>?
+    private var outcome: Result<[String], any Error>?
+    func install(_ waiting: CheckedContinuation<[String], any Error>) {
+        let ready: Result<[String], any Error>? = lock.withLock {
+            if let outcome { return outcome }
+            continuation = waiting; return nil
+        }
+        if let ready { waiting.resume(with: ready) }
+    }
+    func finish(_ result: Result<[String], any Error>) {
+        let waiting: CheckedContinuation<[String], any Error>? = lock.withLock {
+            guard outcome == nil else { return nil }
+            outcome = result
+            let value = continuation; continuation = nil; return value
+        }
+        waiting?.resume(with: result)
     }
 }
 
