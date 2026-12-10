@@ -2,7 +2,9 @@ import Foundation
 import Testing
 @testable import AIUtilityMedia
 
-let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZQAAAABJRU5ErkJggg==")!
+// A complete 1x1 PNG (every chunk with its CRC, ending in IEND). The widely copied 67-byte version is one byte
+// short and fails the container check added for review P2-11.
+let png = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII=")!
 let mediaURL = URL(string: "https://media.example.org/file.png")!
 
 private func le16(_ value: Int) -> [UInt8] { [UInt8(value & 0xff), UInt8((value >> 8) & 0xff)] }
