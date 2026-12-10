@@ -6,7 +6,8 @@
 #
 # The expected device x page list is fixed up front (see manifest below), never derived from what
 # happened to run: SCREENSHOT_SET=new expects only the newest pages, "all" expects every page
-# (including the newest). After capturing, every expected image is checked (file present, valid PNG,
+# (including the newest). After capturing, every expected image is checked (file present, the whole PNG
+# decodes: chunk CRCs, complete zlib data, exact scanline bytes for the declared size, valid filter types;
 # non-zero size, orientation and aspect ratio of that device); the script exits 1 and lists the
 # problems if anything is missing or wrong, so a partial set never looks complete.
 #
@@ -53,7 +54,7 @@ check_set() {
 
 # Checks DIR/<name>.png for every manifest line on stdin; writes DIR/verify.txt; exit 1 on any problem.
 IFS= read -r -d '' VERIFY_PY <<'PY'
-import os, struct, sys
+import os, struct, sys, zlib
 from pathlib import Path
 
 shots = Path(sys.argv[1])
@@ -63,20 +64,92 @@ MIN_SHORT_SIDE = 300  # pixels; the real shots are 1488 (iPad mini @2x) and 1206
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+# Samples per pixel of each PNG colour type, and the bit depths the format allows for it.
+CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+DEPTHS = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+# Adam7 passes: (x start, y start, x step, y step).
+ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+
+
+def decode(data):
+    """Decode the whole PNG stream: every chunk CRC, chunk order, the complete zlib stream of all IDAT chunks,
+    the exact number of filtered scanline bytes for the declared size and a valid filter type on every scanline.
+    Once those hold, undoing the filters cannot fail, so the image decodes to exactly width x height pixels.
+    Returns (problem, width, height); problem is "" for a valid image."""
+    if len(data) < 8 or data[:8] != SIGNATURE:
+        return "not a PNG file (%d bytes)" % len(data), 0, 0
+    position, chunks = 8, []
+    while position < len(data):
+        if position + 12 > len(data):
+            return "truncated PNG (incomplete chunk at byte %d)" % position, 0, 0
+        length = struct.unpack(">I", data[position:position + 4])[0]
+        kind = data[position + 4:position + 8]
+        end = position + 12 + length
+        if length > 0x7FFFFFFF or end > len(data):
+            return "truncated PNG (%s chunk runs past the end of the file)" % kind.decode("latin-1"), 0, 0
+        body = data[position + 8:position + 8 + length]
+        if zlib.crc32(kind + body) & 0xFFFFFFFF != struct.unpack(">I", data[end - 4:end])[0]:
+            return "CRC error in %s chunk" % kind.decode("latin-1"), 0, 0
+        chunks.append((kind, body))
+        position = end
+        if kind == b"IEND":
+            break
+    if not chunks or chunks[0][0] != b"IHDR" or len(chunks[0][1]) != 13:
+        return "not a PNG file (no IHDR chunk first)", 0, 0
+    if chunks[-1][0] != b"IEND":
+        return "truncated PNG (no IEND chunk at the end)", 0, 0
+    if position != len(data):
+        return "%d unexpected bytes after IEND" % (len(data) - position), 0, 0
+    width, height, depth, colour, compression, filtering, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
+    if width == 0 or height == 0:
+        return "empty image %dx%d" % (width, height), width, height
+    if colour not in CHANNELS or depth not in DEPTHS[colour] or compression or filtering or interlace > 1:
+        return "unsupported IHDR (depth %d, colour type %d)" % (depth, colour), width, height
+    kinds = [kind for kind, _ in chunks]
+    if colour == 3 and b"PLTE" not in kinds:
+        return "palette image without PLTE chunk", width, height
+    idat = [index for index, kind in enumerate(kinds) if kind == b"IDAT"]
+    if not idat:
+        return "no image data (IDAT chunk missing)", width, height
+    if idat != list(range(idat[0], idat[-1] + 1)):
+        return "IDAT chunks are not consecutive", width, height
+    bits = CHANNELS[colour] * depth
+    passes = [(width, height)] if not interlace else [
+        ((width - x + dx - 1) // dx, (height - y + dy - 1) // dy) for x, y, dx, dy in ADAM7]
+    passes = [(w, h) for w, h in passes if w and h]
+    expected = sum(h * (1 + (w * bits + 7) // 8) for w, h in passes)
+    stream = zlib.decompressobj()
+    try:
+        pixels = stream.decompress(b"".join(chunks[i][1] for i in idat), expected + 1)
+    except zlib.error as error:
+        return "corrupt image data (%s)" % error, width, height
+    if len(pixels) > expected:
+        return "more image data than %dx%d needs" % (width, height), width, height
+    if not stream.eof:
+        return "incomplete image data (zlib stream not finished, %d of %d bytes)" % (len(pixels), expected), width, height
+    if stream.unused_data:
+        return "unexpected bytes after the image data stream", width, height
+    if len(pixels) != expected:
+        return "image data too short: %d of %d bytes for %dx%d" % (len(pixels), expected, width, height), width, height
+    offset = 0
+    for w, h in passes:
+        row = 1 + (w * bits + 7) // 8
+        for line in range(h):
+            if pixels[offset] > 4:
+                return "invalid filter type %d on scanline %d" % (pixels[offset], line), width, height
+            offset += row
+    return "", width, height
+
+
 def check(path, label, orient):
     if not path.is_file():
         raw = path.with_name(path.stem + "-raw.png")
         extra = " (only the raw simctl framebuffer was saved, the in-app capture did not arrive)" if raw.is_file() else ""
         return "missing" + extra, ""
-    data = path.read_bytes()
-    if len(data) < 45 or data[:8] != SIGNATURE or data[12:16] != b"IHDR":
-        return "not a PNG file (%d bytes)" % len(data), ""
-    if b"IEND" not in data[-12:]:
-        return "truncated PNG (no IEND chunk at the end)", ""
-    width, height = struct.unpack(">II", data[16:24])
+    problem, width, height = decode(path.read_bytes())
     dims = "%dx%d" % (width, height)
-    if width == 0 or height == 0:
-        return "empty image " + dims, dims
+    if problem:
+        return problem, dims if width and height else ""
     if orient == "portrait" and not height > width:
         return "expected portrait (height > width), got " + dims, dims
     if orient == "landscape" and not width > height:

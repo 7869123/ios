@@ -98,7 +98,7 @@
 ## 5b. 主 App 安装包（2026-11-08 起）
 
 手动运行 workflow 并勾选 `build_apple` 后，app job 会导出主 App 的未签名安装包：
-Actions 运行页面底部 Artifacts → `AIUtility-unsigned-ipa-<运行编号>`（保留 7 天），解压得到 `AIUtility-unsigned.ipa`。
+Actions 运行页面底部 Artifacts → `AIUtility-unsigned-ipa-<运行编号>-<尝试次数>`（保留 7 天），解压得到 `AIUtility-unsigned.ipa`。
 日志里的 `ipa-contents.log` 记录 Bundle ID、版本、启动画面和 SHA-256。下面第 6 节的签名安装步骤同样适用于这个文件。
 
 ## 6. 未来通过 Windows + 免费 Apple ID 签名安装的步骤

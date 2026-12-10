@@ -11,6 +11,12 @@ base="${1:-}"
 failed=0
 step() { printf '\n== %s\n' "$1"; }
 run() { "$@" || failed=1; }
+# Every range below depends on the base: an unknown base must fail the check, never shrink it to nothing.
+if ! git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then
+  echo "base '$base' is not a commit (no upstream? pass the base ref explicitly); nothing was checked"
+  printf '\nPRE-PUSH CHECK: FAIL\n'
+  exit 1
+fi
 
 step "1/6 Swift grammar, source hygiene, plists (tree-sitter; not type checking)"
 if "$PY" -c 'import tree_sitter, tree_sitter_swift' 2>/dev/null; then
@@ -72,26 +78,28 @@ run env PREPUSH_BASE="$base" "$PY" scripts/check_personal_info.py
 
 step "5b Commit timezone of commits to push (must be +0000, public repository)"
 # Commits already on any origin branch are public already; only newly published ones must be UTC.
-tz=$(git log --format='%h %ad %cd' --date=format:%z "$base..HEAD" --not --remotes=origin | awk '$2!="+0000" || $3!="+0000"')
-if [ -n "$tz" ]; then echo "non-UTC commits (commit with TZ=UTC):"; echo "$tz"; failed=1; else echo "all commits to push use +0000"; fi
+if ! dates=$(git log --format='%h %ad %cd' --date=format:%z "$base..HEAD" --not --remotes=origin); then
+  echo "could not list the commits to push"; failed=1
+else
+  tz=$(printf '%s\n' "$dates" | awk 'NF && ($2!="+0000" || $3!="+0000")')
+  if [ -n "$tz" ]; then echo "non-UTC commits (commit with TZ=UTC):"; echo "$tz"; failed=1; else echo "all commits to push use +0000"; fi
+fi
 
 step "6/6 Secret and author audit of all reachable history (values never printed)"
-# Findings in already-pushed history are reported; findings in HEAD's tree or in commits being
-# pushed ($base..HEAD) block the push.
-report=$("$PY" scripts/prepush_audit.py)
-new_objects=$( { git ls-tree -r HEAD | awk '{print $3}'; git rev-list --objects "$base..HEAD" | awk '{print $1}'; } | sort -u)
-printf '%s\n' "$report" | NEW_OBJECTS="$new_objects" "$PY" -c '
-import json, os, sys
+# prepush_audit.py --base decides: findings in HEAD's tree, or in any blob a commit to push adds (under each path it
+# is added at), block the push; findings only in already-pushed history are reported. Exit 2 = the scan itself failed.
+report=$("$PY" scripts/prepush_audit.py --base "$base"); audit_code=$?
+printf '%s\n' "$report" | "$PY" -c '
+import json, sys
 r = json.load(sys.stdin)
-new = set(os.environ["NEW_OBJECTS"].split())
-blocking = [f for f in r["sensitive_findings"] if f["object"] in new]
-history = [f for f in r["sensitive_findings"] if f["object"] not in new]
-print("blobs", r["reachable_blobs_scanned"], "| large", len(r["large_objects"]), "| unexpected authors", len(r["unexpected_author_email_fingerprints"]))
-print("findings in HEAD / commits to push:", [(f["rule"], f["path"]) for f in blocking] or "none")
-print("findings only in already-pushed history (cannot be removed without rewriting):", sorted({(f["rule"], f["path"]) for f in history}) or "none")
+if "scan_failed" in r:
+    print("audit could not run:", r["scan_failed"]); sys.exit(0)
+print("blobs", r["reachable_blobs_scanned"], "| published blob paths", r["published_blob_paths_scanned"], "| large", len(r["large_objects"]), "| unexpected authors", len(r["unexpected_author_email_fingerprints"]))
+print("findings in HEAD / commits to push:", [(f["rule"], f["path"]) for f in r["blocking_findings"]] or "none")
+print("findings only in already-pushed history (cannot be removed without rewriting):", sorted({(f["rule"], f["path"]) for f in r["history_only_findings"]}) or "none")
 print("historical local-path files:", r["local_environment_path_files"])
-sys.exit(1 if blocking or r["large_objects"] or r["unexpected_author_email_fingerprints"] else 0)
-' || failed=1
+' || { echo "audit report unreadable"; failed=1; }
+[ "$audit_code" -eq 0 ] || { echo "audit exit code $audit_code"; failed=1; }
 
 printf '\n%s\n' "$([ "$failed" -eq 0 ] && echo 'PRE-PUSH CHECK: PASS (not a substitute for the Apple SDK build)' || echo 'PRE-PUSH CHECK: FAIL')"
 exit "$failed"

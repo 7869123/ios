@@ -52,7 +52,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace swift:6.0.3 \
 
 此命令尚未在当前 Windows 执行，首次会下载镜像；本轮没有为此安装 Docker、WSL、Visual Studio 或 Swift。新 Linux CI 保存 core-linux-evidence 日志与退出码，任务有时限。不要将 CI 配置存在描述为 CI 通过。
 
-源码审查包生成：先提交，再运行 `python scripts/package_review.py`；仅打包 HEAD 的受跟踪源码及完整 Git 历史 bundle，忽略凭据、缓存和未跟踪数据，并检查 ZIP CRC、bundle 和 SHA-256。详见 REVIEW.md。
+源码审查包生成：先提交，再运行 `python scripts/package_review.py`；仅打包 HEAD 的受跟踪源码及只含 HEAD 这一个 ref 的历史 bundle（快照提交及其祖先，不带其他本地分支和 tag），忽略凭据、缓存和未跟踪数据，并检查 ZIP CRC、bundle 和 SHA-256。详见 REVIEW.md。
 
 ## 第一轮本机记录（历史）
 

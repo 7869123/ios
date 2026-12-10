@@ -5,7 +5,9 @@ name: Swift validation
 # - workflow_dispatch: build_apple = full macOS validation (required before merging a PR),
 #   build_poc = iOS 27 PoC on xcode-27, publish_previews = commit app previews,
 #   live_checks = read-only checks against the real public sites (never on push or PR).
-# A newer run on the same ref cancels the older one.
+# A newer run of the same kind (same ref, event and manual inputs) cancels the older one; runs for other purposes
+# (for example diagnostics only vs. a full build_apple run) do not cancel each other.
+# Only the publish-previews job can write to the repository.
 on:
   push:
     branches: [main]
@@ -40,7 +42,8 @@ on:
         type: boolean
         default: false
 concurrency:
-  group: swift-validation-${{ github.ref }}
+  # One group per ref, event and validation purpose (the boolean inputs; empty on push and pull_request).
+  group: swift-validation-${{ github.ref }}-${{ github.event_name }}-${{ format('apple{0}-poc{1}-previews{2}-live{3}-diag{4}', inputs.build_apple, inputs.build_poc, inputs.publish_previews, inputs.live_checks, inputs.diagnostics) }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -53,6 +56,29 @@ jobs:
     timeout-minutes: 10
     container: swift:6.0.3
     steps:
+      - name: Check that the manual inputs fit together
+        # Fails the run at once instead of skipping a requested step later (a skipped publish looked like a pass).
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          BUILD_APPLE: ${{ inputs.build_apple }}
+          PUBLISH_PREVIEWS: ${{ inputs.publish_previews }}
+          SCREENSHOT_SET: ${{ inputs.screenshot_set }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          failed=0
+          if [ "$PUBLISH_PREVIEWS" = "true" ] && [ "$BUILD_APPLE" != "true" ]; then
+            echo "::error::publish_previews needs build_apple (the screenshots come from the app job); nothing would be published"
+            failed=1
+          fi
+          if [ "$PUBLISH_PREVIEWS" = "true" ] && [ "$REF_TYPE" != "branch" ]; then
+            echo "::error::publish_previews commits to the branch the run was started on; this run is on a $REF_TYPE"
+            failed=1
+          fi
+          if [ "$PUBLISH_PREVIEWS" != "true" ] && [ "$SCREENSHOT_SET" = "new" ]; then
+            echo "::warning::screenshot_set=new has no effect without publish_previews"
+          fi
+          exit "$failed"
       - uses: actions/checkout@v4
         id: checkout
         with:
@@ -181,8 +207,9 @@ jobs:
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_apple)
     needs: [core-linux, apple]
     runs-on: macos-latest
-    permissions:
-      contents: write
+    # Read-only like every job except publish-previews; staged previews are handed over as an artifact.
+    outputs:
+      preview_artifact: ${{ steps.stage_previews.outputs.artifact }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
@@ -240,7 +267,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.app_archive.outcome == 'success'
         with:
-          name: AIUtility-unsigned-ipa-${{ github.run_id }}
+          name: AIUtility-unsigned-ipa-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/app-ipa/AIUtility-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
@@ -278,76 +305,63 @@ jobs:
           retention-days: 7
           if-no-files-found: error
           include-hidden-files: false
-      - name: Commit downscaled previews to this branch (manual review runs only)
-        # Runs only after the capture step passed its full check. Nothing in validation/ui-preview is
-        # deleted or replaced unless the whole set converted cleanly in a staging folder first.
+      - name: Stage downscaled previews for the publish job (manual publish_previews runs only)
+        # Runs only after the capture step passed its full check. Checks the whole expected list again and converts
+        # every image to JPEG in a staging folder; nothing in the repository is changed here.
+        id: stage_previews
         if: github.event_name == 'workflow_dispatch' && inputs.publish_previews && steps.screenshots.outcome == 'success'
         shell: bash
         env:
-          TOKEN: ${{ github.token }}
           SET_NAME: ${{ inputs.screenshot_set || 'all' }}
+          RUN_ID: ${{ github.run_id }}
+          SOURCE_SHA: ${{ github.sha }}
+          ARTIFACT: ui-preview-staged-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          set -euo pipefail
-          shots=artifacts/app/screenshots
-          preview=validation/ui-preview
-          # Check the complete expected list again (same check as the capture step): any missing or bad
-          # image stops here, before the previews are touched.
-          bash scripts/app_screenshots.sh --verify "$shots" "$SET_NAME"
-          names=$(bash scripts/app_screenshots.sh --manifest "$SET_NAME")
-          expected_count=$(printf '%s\n' "$names" | grep -c .)
-          # Build the whole set in a staging folder first.
-          stage="$RUNNER_TEMP/ui-preview"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-          {
-            printf 'run=%s\nsha=%s\nset=%s\n' "${{ github.run_id }}" "${{ github.sha }}" "$SET_NAME"
-            if [ "$SET_NAME" = "new" ]; then
-              echo "note=only the pages below are from this run; other images are from earlier runs"
-              if [ -f "$preview/SOURCE.txt" ]; then
-                previous_run=$(grep -m1 '^run=' "$preview/SOURCE.txt" | cut -d= -f2- || true)
-                if grep -qx 'set=all' "$preview/SOURCE.txt"; then
-                  full_run="$previous_run"
-                else
-                  full_run=$(grep -m1 '^previous_full_run=' "$preview/SOURCE.txt" | cut -d= -f2- || true)
-                fi
-                echo "previous_run=${previous_run:-unknown}"
-                echo "previous_full_run=${full_run:-unknown}"
-              fi
-            fi
-          } > "$stage/SOURCE.txt"
-          converted=0
-          for n in $names; do
-            sips -s format jpeg -s formatOptions 70 -Z 1200 "$shots/$n.png" --out "$stage/$n.jpg" >/dev/null
-            [ -s "$stage/$n.jpg" ] || { echo "::error::could not convert $n.png to JPEG; nothing committed"; exit 1; }
-            info=$(head -n 1 "$shots/$n.info.txt" 2>/dev/null || true)
-            echo "$n=in-app${info:+ $info}" >> "$stage/SOURCE.txt"
-            converted=$((converted + 1))
-          done
-          [ "$converted" -eq "$expected_count" ] || { echo "::error::converted $converted of $expected_count previews; nothing committed"; exit 1; }
-          echo "staged $converted previews (set: $SET_NAME)"
-          # Complete: "all" replaces the whole folder, "new" replaces only its own pages and SOURCE.txt.
-          if [ "$SET_NAME" = "all" ]; then
-            rm -rf "$preview"
-            mkdir -p "$(dirname "$preview")"
-            cp -R "$stage" "$preview"
-          else
-            mkdir -p "$preview"
-            cp "$stage"/*.jpg "$stage/SOURCE.txt" "$preview/"
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
-          git add -A validation/ui-preview
-          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
-          git commit -m "Update UI review previews from run ${{ github.run_id }}"
-          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
-          echo "::add-mask::$auth"
-          # The branch may have moved during the run: rebase the preview commit onto it and retry.
-          for attempt in 1 2 3; do
-            if git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" push origin "HEAD:${{ github.ref_name }}"; then exit 0; fi
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" fetch origin "${{ github.ref_name }}"
-            git rebase FETCH_HEAD
-          done
-          echo "::error::could not push previews after 3 attempts"; exit 1
+          bash scripts/publish_previews.sh stage artifacts/app/screenshots "$SET_NAME" "$RUNNER_TEMP/ui-preview"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.stage_previews.outcome == 'success'
+        with:
+          name: ui-preview-staged-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ui-preview/
+          retention-days: 1
+          if-no-files-found: error
+  publish-previews:
+    # The only job with write access. Commits the previews staged by the app job to the branch the run was started
+    # on, and only if that branch still matches the screenshots' source commit (Markdown or validation/ changes
+    # since then are allowed; any other change stops the publish). Never runs on push, pull_request or a tag.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_previews
+    needs: app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    # Publishes to one branch wait for each other instead of racing (a newer pending one replaces an older pending one).
+    concurrency:
+      group: swift-validation-publish-previews-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - name: Require the previews staged by the app job
+        if: needs.app.outputs.preview_artifact == ''
+        run: |
+          echo "::error::the app job staged no previews; nothing to publish"
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.app.outputs.preview_artifact }}
+          path: ${{ runner.temp }}/ui-preview
+      - name: Commit the staged previews if the branch still matches this run's source
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ github.ref }}
+          TARGET_REF_TYPE: ${{ github.ref_type }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash scripts/publish_previews.sh publish "$RUNNER_TEMP/ui-preview"
   poc-sdk:
     if: github.event_name == 'workflow_dispatch' && inputs.build_poc
     needs: core-linux
@@ -541,11 +555,16 @@ jobs:
           swift test --package-path Packages/AIUtilityNetwork --filter LiveNetworkChecks > live-network-checks.log 2>&1
           network_code=$?
           if [ "$code" -eq 0 ]; then code=$network_code; fi
-          echo "== LIVE-CHECK summary (exit $code)"
+          echo "== LIVE-CHECK report (swift test exit $code)"
           if [ -s "$AIUTILITY_LIVE_REPORT" ]; then cat "$AIUTILITY_LIVE_REPORT"; else echo "no LIVE-CHECK lines (build or test runner failure)"; fi
+          # Every expected check must have reported; prints the coverage (checks answering ok) and fails on a
+          # missing check, an unparsable answer or an unknown outcome. "unavailable" is reported, not a failure.
+          python3 scripts/live_check_report.py "$AIUTILITY_LIVE_REPORT" --summary "$GITHUB_STEP_SUMMARY"
+          report_code=$?
           tail -n 40 live-checks.log
           tail -n 40 live-network-checks.log
-          exit $code
+          if [ "$code" -eq 0 ]; then code=$report_code; fi
+          exit "$code"
   diagnostics:
     # Manual only: measurements that would otherwise wait for a device (Vision language matrix, oriented
     # regions, PNG text chunks, HEIC, GIF memory, Keychain). Reports DIAG lines; does not fail on an outcome.

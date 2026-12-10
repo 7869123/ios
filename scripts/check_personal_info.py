@@ -1,8 +1,21 @@
-"""Check tracked text without confusing verified GitHub artifact references with phone numbers."""
+"""Personal-info and credential scan of what a push publishes, without printing matched values.
+
+Without PREPUSH_BASE: the tracked files of the working tree. With PREPUSH_BASE=<upstream>: also every blob that a
+commit in PREPUSH_BASE..HEAD (not yet on origin) adds or changes, under each path it is added at, those paths
+themselves, and each such commit's message, author and committer (name and e-mail). The same rules apply to all of
+them: the personal-info PATTERNS below and the credential RULES of prepush_audit.py. Images are scanned in their
+metadata (PNG text chunks, JPEG APPn/COM), never in pixel data. A git failure is a scan failure (exit 2), not a pass.
+"""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prepush_audit import ALLOWED_AUTHORS, image_text, pushed_blobs, secret_findings  # noqa: E402
+import prepush_audit  # noqa: E402
 
 PATTERNS = {
     # Windows (also JSON-escaped "C:\\\\Users"), macOS and Linux home folders, with or without a trailing slash.
@@ -13,7 +26,9 @@ PATTERNS = {
     "team_id": re.compile(r"DEVELOPMENT_TEAM\s*[:=]\s*[\"']?[A-Z0-9]{10}\b"),
     "search_key": re.compile(r"(?i)(?:api_key|saucenao[_ ]?key)\s*[:=]\s*[\"']?[0-9a-f]{40}\b"),
 }
-ARTIFACT_NAME = re.compile(r"(?:core-linux-evidence|apple-evidence|app-evidence|poc-evidence|app-screenshots|PoC-unsigned-ipa)-[0-9]+-[0-9]+")
+# Evidence artifacts named <kind>-<run_id>-<run_attempt> by swift.yml (the App IPA has the attempt since C07).
+ARTIFACT_NAME = re.compile(r"(?:core-linux-evidence|apple-evidence|app-evidence|poc-evidence|app-screenshots|diagnostics"
+                           r"|PoC-unsigned-ipa|AIUtility-unsigned-ipa)-[0-9]+-[0-9]+")
 ARTIFACT_URL = re.compile(
     r"(https://github\.com/7869123/ios/actions/runs/[0-9]+/artifacts/)[0-9]+(?=$|[\s)\]>,\"'])")
 PUBLIC_RUNNER_PATH = re.compile(r"/(?:Users|home)/runner(?=/|$|[\s\"'`])")
@@ -51,49 +66,93 @@ def scan_text(path, text):
     return findings
 
 
-def scan_objects(objects):
-    """Text blobs added by the commits being pushed, so an intermediate commit cannot publish what a later
-    commit removes. Paths come from `git rev-list --objects` lines ("<oid> <path>")."""
+def scan_data(path, data):
+    """(line, rule) findings of every applicable rule in the bytes DATA stored at PATH. Raster images are reduced to
+    their metadata text; other binary data (NUL bytes) is skipped."""
+    meta = image_text(data)
+    if meta is not None:
+        data = meta
+    elif b"\0" in data:
+        return []
+    findings = scan_text(path, data.decode("utf-8", errors="replace"))
+    for rule, match, haystack in secret_findings(path, data):
+        findings.append((haystack[:match.start()].count(b"\n") + 1, rule))
+    return findings
+
+
+def scan_metadata(label, text):
+    """Rules for a commit message, a path or an identity: personal-info PATTERNS and credential RULES."""
+    findings = scan_text(label, text)
+    for rule, match, haystack in secret_findings(label, text.encode()):
+        findings.append((haystack[:match.start()].count(b"\n") + 1, rule))
+    return findings
+
+
+def scan_objects(pairs):
+    """Blobs (and their paths) published by the commits being pushed, so an intermediate commit cannot publish what a
+    later commit removes. PAIRS are (blob id, path) from prepush_audit.pushed_blobs."""
     findings = []
-    for line in objects:
-        oid, _, name = line.partition(" ")
-        if not name or name.endswith((".jpg", ".png")) or (name.startswith("validation/") and name.endswith(".log")):
-            continue
-        if subprocess.run(["git", "cat-file", "-t", oid], capture_output=True, text=True).stdout.strip() != "blob":
-            continue
-        data = subprocess.check_output(["git", "cat-file", "-p", oid])
-        if b"\0" in data:
-            continue
-        for number, kind in scan_text(name, data.decode("utf-8", errors="replace")):
+    for oid, name in sorted(pairs):
+        for _, kind in scan_metadata("path", name):
+            findings.append(f"{name}: {kind} pattern in a path to push (value withheld)")
+        data = subprocess.run(["git", "cat-file", "blob", oid], check=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE).stdout
+        for number, kind in scan_data(name, data):
             findings.append(f"{name}:{number}: {kind} pattern in a commit to push (value withheld)")
     return findings
 
 
-def main():
-    paths = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+def scan_commits(base):
+    """Message, author and committer of each commit in BASE..HEAD that is not on origin yet."""
     findings = []
-    import os
-    base = os.environ.get("PREPUSH_BASE")
-    if base:
-        objects = subprocess.check_output(["git", "rev-list", "--objects", f"{base}..HEAD", "--not", "--remotes=origin"]).decode().splitlines()
-        findings += scan_objects(objects)
-        # Commit messages and author/committer names of the commits to push.
-        log = subprocess.check_output(["git", "log", "--format=%H%x00%an%x00%cn%x00%B%x1e", f"{base}..HEAD", "--not", "--remotes=origin"]).decode()
-        for record in filter(None, (r.strip() for r in log.split("\x1e"))):
-            sha, author, committer, message = (record.split("\0") + ["", "", "", ""])[:4]
-            if author not in ALLOWED_NAMES or committer not in ALLOWED_NAMES:
-                findings.append(f"commit {sha[:8]}: author or committer name is not an allowed identity (value withheld)")
-            for number, kind in scan_text("COMMIT_MESSAGE", message):
-                findings.append(f"commit {sha[:8]} message line {number}: {kind} pattern (value withheld)")
+    log = subprocess.run(["git", "log", "--format=%H%x00%an%x00%ae%x00%cn%x00%ce%x00%B%x1e", f"{base}..HEAD",
+                          "--not", "--remotes=origin"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+    for record in filter(None, (r.strip(b"\n") for r in log.split(b"\x1e"))):
+        fields = record.decode("utf-8", errors="replace").split("\0")
+        sha, author, author_email, committer, committer_email, message = (fields + [""] * 6)[:6]
+        if author not in ALLOWED_NAMES or committer not in ALLOWED_NAMES:
+            findings.append(f"commit {sha[:8]}: author or committer name is not an allowed identity (value withheld)")
+        if author_email not in ALLOWED_AUTHORS or committer_email not in ALLOWED_AUTHORS:
+            findings.append(f"commit {sha[:8]}: author or committer e-mail is not an allowed identity (value withheld)")
+        for label, text in (("name", author), ("name", committer)):
+            for _, kind in scan_metadata(label, text):
+                findings.append(f"commit {sha[:8]} {label}: {kind} pattern (value withheld)")
+        for number, kind in scan_metadata("COMMIT_MESSAGE", message):
+            findings.append(f"commit {sha[:8]} message line {number}: {kind} pattern (value withheld)")
+    return findings
+
+
+def scan_tree():
+    paths = subprocess.run(["git", "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode().split("\0")
+    findings = []
     for name in filter(None, paths):
-        if name.endswith((".jpg", ".png")) or (name.startswith("validation/") and name.endswith(".log")):
+        for _, kind in scan_metadata("path", name):
+            findings.append(f"{name}: {kind} pattern in a tracked path (value withheld)")
+        file = Path(name)
+        if not file.is_file():  # deleted in the working tree, or a submodule
             continue
-        data = Path(name).read_bytes()
-        if b"\0" in data:
-            continue
-        for line, kind in scan_text(name, data.decode("utf-8", errors="replace")):
+        for line, kind in scan_data(name, file.read_bytes()):
             findings.append(f"{name}:{line}: {kind} pattern (value withheld)")
-    print("\n".join(findings) if findings else "no personal path / location / phone patterns")
+    return findings
+
+
+def main():
+    findings = []
+    base = os.environ.get("PREPUSH_BASE")
+    prepush_audit.REPO = Path.cwd()
+    try:
+        if base:
+            if subprocess.run(["git", "rev-parse", "--verify", "--quiet", base + "^{commit}"],
+                              stdout=subprocess.DEVNULL).returncode != 0:
+                print(f"scan failed: base {base!r} is not a commit; nothing was checked")
+                return 2
+            findings += scan_objects(pushed_blobs(base))
+            findings += scan_commits(base)
+        findings += scan_tree()
+    except (subprocess.CalledProcessError, OSError) as error:
+        print(f"scan failed: {type(error).__name__}; the result is not a pass")
+        return 2
+    print("\n".join(findings) if findings else "no personal path / location / phone / credential patterns")
     return int(bool(findings))
 
 

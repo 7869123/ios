@@ -1,4 +1,12 @@
-"""Scan tracked files and reachable history without printing matched secret values."""
+"""Scan tracked files and reachable history without printing matched secret values.
+
+  prepush_audit.py                 report findings in all reachable history (exit 1 on any finding)
+  prepush_audit.py --base REF      also decide what blocks a push: findings in HEAD's tree or in any blob that a
+                                   commit in REF..HEAD (not yet on origin) adds or changes, scanned under every path
+                                   it is added at; findings only in already-pushed history are reported, not blocking.
+A git failure (unknown base, unreadable object) is a scan failure and exits 2: it never counts as clean.
+"""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -7,10 +15,11 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT
 
 
 def git(*args):
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, stdout=subprocess.PIPE,
+    return subprocess.run(["git", *args], cwd=REPO, check=True, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE).stdout
 
 
@@ -29,6 +38,8 @@ RULES = {
 ALLOWED_AUTHORS = {"aiutility@localhost", "noreply@anthropic.com",
                    "112194185+7869123@users.noreply.github.com",
                    "41898283+github-actions[bot]@users.noreply.github.com"}
+# E-mail domains that are never personal: documentation examples and the identities above.
+PUBLIC_EMAIL_DOMAINS = (b"example.com", b"example.org", b"anthropic.com", b"users.noreply.github.com", b"localhost")
 
 
 def is_public_ci_tool_path(path, data, match):
@@ -75,7 +86,79 @@ def image_text(data):
     return None
 
 
-def main():
+def secret_findings(path, data):
+    """(rule, match, haystack) for every credential rule match in DATA stored at PATH, after the exact exemptions:
+    documentation / allowed e-mail domains, the public CI tool path in validation logs, and e-mail addresses
+    searched only in image metadata (never in compressed pixels). Used for blobs, paths and commit metadata."""
+    image_meta = image_text(data)
+    found = []
+    for rule, pattern in RULES.items():
+        haystack = image_meta if rule == "personal_email" and image_meta is not None else data
+        for match in re.finditer(pattern, haystack):
+            value = match.group()
+            if rule == "personal_email" and value.rsplit(b"@", 1)[1].lower() in PUBLIC_EMAIL_DOMAINS:
+                continue
+            if rule == "personal_email" and is_public_ci_tool_path(path, haystack, match):
+                continue
+            found.append((rule, match, haystack))
+    return found
+
+
+def pushed_blobs(base):
+    """Every (blob id, path) pair the push publishes: HEAD's tree plus each blob that a commit in BASE..HEAD not yet
+    on origin adds or changes (merges against every parent), under each path it appears at. Unlike
+    `rev-list --objects`, which names an object once, a blob re-added at another path is scanned under that path."""
+    pairs = set()
+    for line in git("ls-tree", "-r", "-z", "HEAD").split(b"\0"):
+        if line:
+            meta, _, path = line.partition(b"\t")
+            mode, kind, oid = meta.split()
+            if kind == b"blob":
+                pairs.add((oid.decode(), path.decode("utf-8", errors="replace")))
+    raw = git("log", "--raw", "--no-abbrev", "--no-renames", "-m", "--root", "-z", "--format=commit %H",
+              f"{base}..HEAD", "--not", "--remotes=origin")
+    tokens = raw.split(b"\0")
+    index = 0
+    while index < len(tokens):
+        token = tokens[index].lstrip(b"\n")
+        index += 1
+        if not token.startswith(b":"):
+            continue
+        fields = token[1:].split()
+        path = tokens[index] if index < len(tokens) else b""
+        index += 1
+        new_mode, new_oid, status = fields[1], fields[3], fields[4]
+        if status.startswith(b"D") or new_mode == b"160000" or set(new_oid) == {ord("0")}:
+            continue
+        pairs.add((new_oid.decode(), path.decode("utf-8", errors="replace")))
+    return pairs
+
+
+def scan_failure(message):
+    print(json.dumps({"scan_failed": message}, indent=2))
+    return 2
+
+
+def main(argv=None):
+    global REPO
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", help="upstream of the commits to push; enables the blocking decision")
+    parser.add_argument("--repo", default=str(ROOT), help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    REPO = Path(args.repo)
+    try:
+        return audit(args.base)
+    except (subprocess.CalledProcessError, OSError) as error:
+        detail = error.stderr.decode(errors="replace").strip() if getattr(error, "stderr", None) else str(error)
+        return scan_failure("git failed: " + detail.splitlines()[-1] if detail else "git failed")
+
+
+def audit(base):
+    if base is not None:
+        try:
+            git("rev-parse", "--verify", "--quiet", base + "^{commit}")
+        except subprocess.CalledProcessError:
+            return scan_failure("base %r is not a commit; nothing was checked" % base)
     rows = git("rev-list", "--objects", "--all").decode().splitlines()
     findings, large, local_paths = [], [], set()
     blob_count = 0
@@ -93,20 +176,10 @@ def main():
             local_paths.add(path)
         if path.endswith((".p12", ".pfx", ".mobileprovision", ".key", ".ipa", ".zip", ".bundle")) or Path(path).name.startswith(".env"):
             findings.append({"path": path, "rule": "sensitive_or_generated_file", "object": oid})
-        image_meta = image_text(data)
-        for rule, pattern in RULES.items():
-            # Personal e-mail addresses are searched in image metadata only, not in compressed pixels.
-            haystack = image_meta if rule == "personal_email" and image_meta is not None else data
-            for match in re.finditer(pattern, haystack):
-                value = match.group()
-                if rule == "personal_email" and value.rsplit(b"@", 1)[1].lower() in (
-                        b"example.com", b"example.org", b"anthropic.com", b"users.noreply.github.com", b"localhost"):
-                    continue
-                if rule == "personal_email" and is_public_ci_tool_path(path, haystack, match):
-                    continue
-                findings.append({"path": path, "rule": rule, "object": oid,
-                                 "line": haystack[:match.start()].count(b"\n") + 1,
-                                 "fingerprint": hashlib.sha256(value).hexdigest()[:12]})
+        for rule, match, haystack in secret_findings(path, data):
+            findings.append({"path": path, "rule": rule, "object": oid,
+                             "line": haystack[:match.start()].count(b"\n") + 1,
+                             "fingerprint": hashlib.sha256(match.group()).hexdigest()[:12]})
     # Only commits not yet on any origin branch: pushed history cannot change, and a merge made on github.com
     # (GitHub's own noreply identity) or another agent's branch must not block every later push.
     author_emails = set(filter(None, git("log", "HEAD", "--not", "--remotes=origin", "--format=%ae%n%ce").decode().splitlines()))
@@ -122,8 +195,30 @@ def main():
         "local_environment_path_files": sorted(local_paths),
         "scope": "Tracked reachable Git history; pattern scan plus manual review, not a guarantee against every possible secret",
     }
+    if base is None:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 1 if findings or large or unexpected_authors else 0
+    # Blocking decision: rescan every published (blob, path) pair under its own path, so an exemption that depends on
+    # the path (validation logs, image metadata) cannot be inherited from another path the same blob has elsewhere.
+    pushed = pushed_blobs(base)
+    blocking, last = [], (None, b"")
+    for oid, path in sorted(pushed):
+        if last[0] != oid:
+            last = (oid, git("cat-file", "blob", oid))
+        data = last[1]
+        if path.endswith((".p12", ".pfx", ".mobileprovision", ".key", ".ipa", ".zip", ".bundle")) or Path(path).name.startswith(".env"):
+            blocking.append({"path": path, "rule": "sensitive_or_generated_file", "object": oid})
+        for name, text in (("path", path.encode()), (path, data)):
+            for rule, match, haystack in secret_findings(name, text):
+                blocking.append({"path": path, "rule": rule + ("_in_path" if name == "path" else ""), "object": oid,
+                                 "line": haystack[:match.start()].count(b"\n") + 1,
+                                 "fingerprint": hashlib.sha256(match.group()).hexdigest()[:12]})
+    pushed_objects = {oid for oid, _ in pushed}
+    report["published_blob_paths_scanned"] = len(pushed)
+    report["blocking_findings"] = blocking
+    report["history_only_findings"] = [item for item in findings if item["object"] not in pushed_objects]
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 1 if findings or large or unexpected_authors else 0
+    return 1 if blocking or large or unexpected_authors else 0
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 """The screenshot manifest and the post-capture check of scripts/app_screenshots.sh (no simulator needed)."""
+import functools
 import os
 from pathlib import Path
 import shutil
@@ -15,11 +16,32 @@ BASH = shutil.which("bash")
 SIZES = {"ipad-mini": (1488, 2266), "iphone": (1206, 2622)}
 
 
-def png(width, height):
-    def chunk(kind, body):
-        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
-    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b"")
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+def scanlines(width, height, filter_type=0):
+    """Real pixel rows for an 8-bit RGB image: one filter byte plus 3 bytes per pixel on every row."""
+    return (bytes([filter_type]) + bytes(width * 3)) * height
+
+
+@functools.lru_cache(maxsize=None)
+def png(width, height, data=None, interlace=0):
+    """A complete PNG that decodes to width x height pixels (or carries `data` as its compressed IDAT)."""
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, interlace)
+    if data is None:
+        data = zlib.compress(scanlines(width, height), 1)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", data) + chunk(b"IEND", b"")
+
+
+def adam7(width, height):
+    """Filtered rows of an interlaced 8-bit RGB image, pass by pass (empty passes have no rows)."""
+    rows = b""
+    for x, y, dx, dy in ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)):
+        w, h = (width - x + dx - 1) // dx, (height - y + dy - 1) // dy
+        if w and h:
+            rows += scanlines(w, h)
+    return rows
 
 
 def run(*args):
@@ -127,6 +149,63 @@ class VerifyTests(unittest.TestCase):
         for name in list(cases) + ["ipad-mini-portrait-settings-cards"]:
             self.assertIn(name + ":", result.stdout)
         self.assertIn("5 of 12 expected screenshots", result.stdout)
+
+    def test_images_that_do_not_decode_fail(self):
+        write_set(self.folder, "new")
+        width, height = SIZES["iphone"]
+        good = png(width, height)
+        crc_error = bytearray(good)
+        crc_error[45] ^= 0xFF  # a byte inside the IDAT data; the stored CRC no longer matches
+        rows = scanlines(width, height)
+        cases = {
+            # The old test fixture: a full-size header with an empty IDAT stream (no scanlines at all).
+            "iphone-portrait-settings-translation": png(width, height, zlib.compress(b"")),
+            # Valid CRC, but the IDAT body is not a zlib stream.
+            "iphone-portrait-settings-provider": png(width, height, b"not a zlib stream" * 8),
+            "iphone-portrait-settings-cards": bytes(crc_error),
+            # Pixel data for only half of the declared rows.
+            "iphone-portrait-screenshot-region": png(width, height, zlib.compress(rows[:len(rows) // 2])),
+            # The zlib stream is cut off before its end.
+            "ipad-mini-portrait-settings-cards": png(1488, 2266, zlib.compress(scanlines(1488, 2266))[:-40]),
+            # Every row is there, but with filter type 9 (only 0-4 exist).
+            "ipad-mini-portrait-settings-provider": png(1488, 2266, zlib.compress(scanlines(1488, 2266, 9))),
+            # More rows than the header declares.
+            "ipad-mini-portrait-screenshot-region": png(1488, 2266, zlib.compress(scanlines(1488, 2267))),
+            # Bytes after IEND.
+            "ipad-mini-portrait-settings-translation": png(1488, 2266) + b"extra",
+        }
+        for name, data in cases.items():
+            (self.folder / (name + ".png")).write_bytes(data)
+        result = self.verify("new")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("%d of 12 expected screenshots" % len(cases), result.stdout)
+        expected = {
+            "iphone-portrait-settings-translation": "image data too short",
+            "iphone-portrait-settings-provider": "corrupt image data",
+            "iphone-portrait-settings-cards": "CRC error in IDAT chunk",
+            "iphone-portrait-screenshot-region": "image data too short",
+            "ipad-mini-portrait-settings-cards": "incomplete image data",
+            "ipad-mini-portrait-settings-provider": "invalid filter type 9",
+            "ipad-mini-portrait-screenshot-region": "more image data than",
+            "ipad-mini-portrait-settings-translation": "5 unexpected bytes after IEND",
+        }
+        for name, reason in expected.items():
+            self.assertIn("%s: %s" % (name, reason), result.stdout)
+
+    def test_interlaced_image_with_complete_data_passes(self):
+        write_set(self.folder, "new")
+        width, height = SIZES["iphone"]
+        (self.folder / "iphone-portrait-settings-cards.png").write_bytes(
+            png(width, height, zlib.compress(adam7(width, height), 1), interlace=1))
+        result = self.verify("new")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        # The same rows without the interlace flag are the wrong amount of data for a plain image
+        # (seven passes carry more filter bytes than one).
+        (self.folder / "iphone-portrait-settings-cards.png").write_bytes(
+            png(width, height, zlib.compress(adam7(width, height), 1)))
+        result = self.verify("new")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("iphone-portrait-settings-cards: more image data than", result.stdout)
 
     def test_missing_folder_fails(self):
         self.assertEqual(run("--verify", str(self.folder / "absent"), "all").returncode, 1)

@@ -14,7 +14,7 @@
 不标 ⭐ 的项（布局、文字、本地处理、不联网的提示）模拟器也能看，CI 截图和测试覆盖过一部分，但仍要在真机上看一遍。「（可选）」可以跳过；「（遇到时）」只在出现对应情况时记录。
 
 **设备**：iPad mini 6（主要）；有 iPhone 可以顺带测第 2、7、9、10、12、13 节；第 15 节需要一台 iOS 27 / iPadOS 27 设备。
-**安装包**：最新一次 `build_apple` 运行 Artifacts 里的 `AIUtility-unsigned-ipa-<运行编号>`（保留 7 天，过期要重新编译）；签名安装见 [INSTALL_PREFLIGHT.md](INSTALL_PREFLIGHT.md) 第 5b、6 节。
+**安装包**：最新一次 `build_apple` 运行 Artifacts 里的 `AIUtility-unsigned-ipa-<运行编号>-<尝试次数>`（保留 7 天，过期要重新编译）；签名安装见 [INSTALL_PREFLIGHT.md](INSTALL_PREFLIGHT.md) 第 5b、6 节。
 
 **已在 CI / 模拟器确认、不必重复深测的**（相关项注明「CI 已确认，抽查一次」）：Vision 各语言组合与超高图识别、带方向照片的框选、PNG 生成参数与 HEIC 的处理、GIF 内存上限、超大字号布局、打包后的相册权限说明、B站 / Pixiv / X 公开接口可用。联网格式检查（`live_checks`，[Actions 44914960833](https://github.com/7869123/ios/actions/runs/44914960833)）确认了 Cloudflare、ip.sb、IPIP、两个 STUN、三条 Akamai DNS TXT 和信通院出口定位 / 节点表的接口格式；CI 机房在美国，不代表国内网络和真机上的结果。
 
@@ -24,7 +24,7 @@
 
 ### 0A 安装包与设备
 
-- [ ] 0.1 安装包：最新一次 `build_apple` 运行 Artifacts 里的 `AIUtility-unsigned-ipa-<运行编号>`（保留 7 天，过期要重新编译），记下运行编号。签名工具、专用 Apple ID、首次配对用的 USB 线，按 [INSTALL_PREFLIGHT.md](INSTALL_PREFLIGHT.md) 第 5b、6 节准备。
+- [ ] 0.1 安装包：最新一次 `build_apple` 运行 Artifacts 里的 `AIUtility-unsigned-ipa-<运行编号>-<尝试次数>`（保留 7 天，过期要重新编译），记下运行编号。签名工具、专用 Apple ID、首次配对用的 USB 线，按 [INSTALL_PREFLIGHT.md](INSTALL_PREFLIGHT.md) 第 5b、6 节准备。
 - [ ] 0.2 设备：iPad mini 6（主要），记下系统版本。有 iPhone 的话可以顺带测第 2、7、9、10、12、13 节。第 15 节需要一台 iOS 27 / iPadOS 27 设备和 PoC 安装包 `PoC-unsigned-ipa-<运行编号>-1`（由 `build_poc` 生成）；没有就整节记 ⏭。
 - [ ] 0.3 设备至少留 5 GB 空闲空间（下载、视频转 GIF、选大视频时都会临时占用）；电量充足或接着充电器（第 14 节要连续使用 30 分钟以上）。
 - [ ] 0.4 在控制中心加上「屏幕录制」，出问题时录屏。截图和录屏里不要带 Key、账号、手机号、完整 IP 等私人信息。

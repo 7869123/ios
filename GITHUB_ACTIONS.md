@@ -58,12 +58,12 @@ swift test --package-path Packages/AIUtilityMedia
 | push | 只在 main 上触发：core-linux → apple → app | 合并后的完整验证（PR 分支上的 push 不再重复触发） |
 | 手动 workflow_dispatch，`build_apple` | core-linux → apple → app（编译、Archive、未签名 IPA；不截图） | **合并 PR 前必须跑一次并通过** |
 | 手动，`build_poc` | core-linux → poc-sdk（xcode-27） | 仅在 PoC 源码或其 CI 变更时需要 |
-| 手动，`publish_previews`（配合 `build_apple`） | app 末尾截图并提交缩小的图到 `validation/ui-preview/`；`screenshot_set=all` 替换全部预览（包括最新页面），`new` 只替换最新几页、保留其余 | 该 job 为此拥有 `contents: write`；按设备 × 页面清单逐项核对，**缺任何一张或尺寸不对就让 job 失败、一张都不提交、不删旧预览**（见下文「截图清单与预览提交」） |
+| 手动，`publish_previews`（配合 `build_apple`） | app 末尾截图并提交缩小的图到 `validation/ui-preview/`；`screenshot_set=all` 替换全部预览（包括最新页面），`new` 只替换最新几页、保留其余 | app job 只读，截图通过核对后上传 artifact；只有独立的 `publish-previews` job（ubuntu）拥有 `contents: write` 并负责提交（2026-12-10 起）；按设备 × 页面清单逐项核对，**缺任何一张或尺寸不对就让 job 失败、一张都不提交、不删旧预览**（见下文「截图清单与预览提交」） |
 | 手动，`diagnostics` | diagnostics（macOS，`scripts/ci_diagnostics.sh`） | 真机前诊断：Vision 语言组合、超高图、带方向图片的框选、PNG 文本块、HEIC、GIF 内存、Keychain。每项单独进程、限时，卡住时附 `sample` 调用栈；只输出 DIAG 结论，不因结论失败 |
 | 手动，`live_checks` | live-checks（macOS） | 只读访问真实公开站点（元数据和 HEAD，不下载、不用 Key）；另跑 `AIUtilityNetwork` 的 `LiveNetworkChecks`（Cloudflare trace / 1 MB 下载 / 100 KB 上传、ip.sb、IPIP、两个 STUN、三条 Akamai DNS TXT、信通院控制面的出口定位与节点列表（不申请会话、不测速），报告不写地址）；站点拒绝本机房地址或 UDP 被拦记为 unavailable，不算通过 |
 | 每次 core-linux 与 apple | 也编译并测试 `Packages/AIUtilityNetwork`（apple 另做模拟器 / 真机 SDK 编译） | 2026-11-21 起 |
 
-同一分支或引用上的新运行会自动取消尚在进行的旧运行（`concurrency`）。仅 Markdown 或 validation 证据变更不触发构建。
+并发组按「引用 + 事件 + 各手动开关」划分（2026-12-10 起）：同类运行中较新的会取消较旧的；只跑 diagnostics 或只跑 live checks 的运行不会取消正在进行的完整构建，反之亦然。预览发布另有自己的分支级串行组，不取消。仅 Markdown 或 validation 证据变更不触发构建。
 
 开发节奏：批量本地开发，推送前运行 `scripts/prepush_check.sh`（语法、资源、diff 与敏感信息扫描），一批相关改动完成后再手动跑一次 `build_apple` 完整验证；失败时根据真实日志集中修复后再触发。默认跳过的运行时测试和 PoC 不能标成通过。
 
@@ -80,6 +80,19 @@ swift test --package-path Packages/AIUtilityMedia
 - **完整才提交**：提交步骤只在截图步骤成功后运行，并再核对一次清单；先在 `$RUNNER_TEMP/ui-preview` 把整套图转成 JPEG（`sips`，长边 1200、质量 70）并写好 `SOURCE.txt`，全部转换成功后才动 `validation/ui-preview/`：`all` 整体替换文件夹，`new` 只覆盖这 12 张和 `SOURCE.txt`（记录 `previous_run` / `previous_full_run`，其余图片来自更早的运行）。任何一步失败都一张不提交、旧预览原样保留。
 - `SOURCE.txt` 每行为 `<名称>=in-app <App 写出的模式与窗口尺寸>`；不再有 `missing` 行。截图 artifact（`app-screenshots-运行ID-尝试次数`）含原图及其 `<名称>.info.txt`、`manifest.txt`、`expected.txt`、`missing.txt`（未等到 App 内截图的名称）、`verify.txt` 和 `screenshots.log`。
 - 改页面时同步改脚本里的清单；`scripts/tests/test_app_screenshots.py` 校验清单数量与核对逻辑（不需要模拟器，`scripts/prepush_check.sh` 会运行）。
+
+### 复核 C01–C12 的 CI 与脚本改动（2026-12-10，尚未真实运行）
+
+- **截图完整解码（C01）**：核对时完整解码每张 PNG：每个 chunk 的 CRC、IHDR / IDAT / IEND 的顺序和连续性、IEND 之后不能有多余字节；全部 IDAT 作为一个 zlib 流解开，扫描行字节数必须正好等于声明的宽高（支持隔行），每行滤波类型 0–4。只能说明图片可以解码，不能说明页面内容正确。
+- **推送前检查（C02）**：`scripts/prepush_check.sh` 先确认 base 存在，否则 FAIL。个人信息扫描和凭据审计（`prepush_audit.py --base`）对待推提交新增或修改的每个「blob + 路径」、路径本身、提交说明、作者和提交者（姓名与邮箱）执行同样的规则；验证日志不再跳过，图片只扫描元数据。扫描本身失败（git 错误、base 无效）计为失败。允许的作者邮箱仍为所有者 noreply、noreply@anthropic.com、CI bot 和旧占位身份；作者名限 Claude、AIUtility Development、github-actions[bot]。已推送历史里的发现只报告、不阻断。
+- **预览发布（C03、C04）**：app job 只读，`scripts/publish_previews.sh stage` 把核对过的截图转成 JPEG 并上传 artifact `ui-preview-staged-运行ID-尝试次数`（保留 1 天）。独立的 `publish-previews` job（ubuntu）下载后执行 `publish`：每次推送前读取目标分支最新提交，截图来源提交之后只改了 `*.md` 或 `validation/**` 时接在最新提交上，有其他改动或分支被改写时停止并列出文件（需要在新 HEAD 上重跑）；不 force push，最多试 3 次。目标分支只能是 `refs/heads/` 下的合法分支名。
+- **审查包（C05）**：`scripts/package_review.py` 的 bundle 只含 HEAD；可用 `--base` 指定基准（必须是祖先）；清单的 `verification` 字段说明验证报告记录的提交是否就是本快照。
+- **联网检查报告（C06）**：live-checks 在 swift test 之后运行 `scripts/live_check_report.py`，对照固定清单输出「N/总数 项 ok」并写入运行摘要；缺项、无法解析的行、未知结果词或 FORMAT 让 job 失败，unavailable 等只报告。
+- **IPA 名称（C07）**：`AIUtility-unsigned-ipa-运行ID-尝试次数`，重跑不重名。
+- **输入检查（C08）**：手动运行时，`publish_previews` 没有同时勾选 `build_apple`、或运行在非分支 ref 上，core-linux 第一步直接失败；未勾选 `publish_previews` 却选了 `screenshot_set=new` 只警告。
+- **看门狗（C10）**：`ci_apple.sh` 和 `ci_diagnostics.sh` 通过 `scripts/process_tree.sh` 只对本次启动的进程树 sample 和 TERM / KILL，不再按全局进程名终止。
+- **诊断状态（C11）**：`ci_diagnostics.sh` 为每个用例给出 RAN / TIMEOUT / CRASHED / NOT_RUN / NO_RESULT，写入 `results.tsv`；诊断结论仍不让步骤失败，但有用例超时、崩溃、没运行或没出结果时，全部跑完后以退出码 2 失败。
+- 只能靠真实运行确认：真实截图能否通过新解码、`publish-previews` 能否用 `github.token` 推送、新并发组的实际分组、macOS bash 下 `publish_previews.sh` 与 `process_tree.sh` 的表现、live-checks 报告与真实 Swift 输出的对接。
 
 ## 4. 构建失败同样保存证据
 
@@ -105,15 +118,12 @@ artifact 名为 `core-linux-evidence-运行ID-尝试次数`，保留 7 天；只
 
 main 已成功推送，首轮测试编译错误已修复。[已通过运行 42335206895](https://github.com/7869123/ios/actions/runs/42335206895)：版本/build/test 退出码全部 0，36 项通过、1 项真实 API 测试跳过。失败 artifact 也已实际下载验证，包含且仅包含四个预期日志。
 
-维护辅助命令（需要系统凭据管理器已有登录，不传 Token 参数）：
+维护辅助命令：
 
 ```sh
-python scripts/prepush_audit.py
-python scripts/github_actions.py inspect
-python scripts/github_actions.py runs --sha YOUR_COMMIT_SHA
-python scripts/github_actions.py jobs --run-id RUN_ID
-python scripts/github_actions.py logs --run-id RUN_ID
-python scripts/github_actions.py evidence --run-id RUN_ID
+python scripts/prepush_audit.py --base origin/<分支>
 ```
+
+旧工具 `scripts/github_actions.py` 已停用（2026-12-10，复核 C12）：它要求私有仓库、只能在 main 上触发，证据文件清单也已过期，现在运行会直接退出并提示参阅本文档。查看和触发运行请使用 Actions 页面或已授权的 GitHub REST API。
 
 helper 不打印 Token，不将认证头转发给签名下载地址，CI 日志只写到被忽略的 artifacts/。`dispatch` 子命令可在 push 未触发时手动运行 main 的 Core workflow；不启用 Apple 选项。

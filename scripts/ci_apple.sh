@@ -6,6 +6,8 @@ aiutility_logs="$aiutility_root/artifacts/apple"
 mkdir -p "$aiutility_logs"
 : > "$aiutility_logs/exit-codes.txt"
 aiutility_failed=0
+# shellcheck source=scripts/process_tree.sh
+. "$aiutility_root/scripts/process_tree.sh"
 
 record() {
   local name="$1"
@@ -18,16 +20,15 @@ record() {
 }
 
 # Like record, but stops a command that runs longer than $2 seconds so its log is still printed (a stalled test
-# otherwise ran into the job timeout with no output at all).
+# otherwise ran into the job timeout with no output at all). Only that command's own process tree is stopped.
 record_limited() {
   local name="$1" seconds="$2"
   shift 2
   "$@" > "$aiutility_logs/$name.log" 2>&1 &
   local pid=$!
   ( sleep "$seconds"; if kill -0 "$pid" 2>/dev/null; then
-      echo "WATCHDOG: $name still running after ${seconds}s; stopping it" >> "$aiutility_logs/$name.log"
-      pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null; sleep 5
-      pkill -KILL -f 'swiftpm-testing-helper|xctest' 2>/dev/null; kill -KILL "$pid" 2>/dev/null
+      echo "WATCHDOG: $name still running after ${seconds}s; stopping its process tree" >> "$aiutility_logs/$name.log"
+      stop_tree "$pid" 5
     fi ) &
   local dog=$!
   wait "$pid"; local code=$?

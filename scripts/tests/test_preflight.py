@@ -23,6 +23,14 @@ class PersonalInfoTests(unittest.TestCase):
         text = json.dumps({"artifacts": [artifact()]})
         self.assertEqual(scan_text("validation/example/summary.json", text), [])
 
+    def test_current_workflow_artifact_names_are_exempt(self):
+        for name in ("AIUtility-unsigned-ipa-48438568447-2", "diagnostics-48438568447-1"):
+            text = json.dumps({"artifacts": [dict(artifact(), name=name)]})
+            self.assertEqual(scan_text("validation/example/summary.json", text), [], name)
+        # The old IPA name without the attempt keeps the full check.
+        text = json.dumps({"artifacts": [dict(artifact(), name="AIUtility-unsigned-ipa-48438568447")]})
+        self.assertTrue(scan_text("validation/example/summary.json", text))
+
     def test_metadata_exception_does_not_hide_other_fields(self):
         text = json.dumps({"artifacts": [dict(artifact(), contact=phone())]})
         self.assertTrue(any(rule == "phone" for _, rule in scan_text("validation/example/summary.json", text)))
@@ -104,6 +112,18 @@ class CredentialTests(unittest.TestCase):
         for name, fixture in fixtures.items():
             with self.subTest(rule=name):
                 self.assertIsNotNone(re.search(RULES[name], b"export PATH=/Users/runner/bin " + fixture))
+
+
+class RetiredToolTests(unittest.TestCase):
+    def test_old_github_actions_helper_stops_and_points_to_the_guide(self):
+        import subprocess
+        script = Path(__file__).resolve().parents[1] / "github_actions.py"
+        for args in ([], ["dispatch", "--apple"], ["evidence", "--run-id", "1"]):
+            result = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("retired", result.stderr)
+            self.assertIn("GITHUB_ACTIONS.md", result.stderr)
+            self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":
