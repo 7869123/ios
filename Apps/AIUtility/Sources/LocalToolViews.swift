@@ -235,7 +235,7 @@ private struct OutdatedResultNotice: View {
         defer { running = false }
         let output = FileManager.default.temporaryDirectory.appendingPathComponent("AIUtilityExports", isDirectory: true)
         do { try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true) }
-        catch { self.error = exportFailureMessage(isOutOfSpace(error) ? .storageFull : .storageUnavailable); return }
+        catch { self.error = exportFailureMessage(error); return }
         let options = GIFOptions(start: settings.start, duration: settings.duration, fps: settings.fps, maxWidth: settings.width)
         do { result = try await makeGIF(fromVideo: video.url, outputDirectory: output, options: options); resultSettings = settings }
         catch {
