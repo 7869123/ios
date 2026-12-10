@@ -5,22 +5,17 @@ import Network
 /// Raw TCP for the China Academy of ICT nodes (plain HTTP on IP:port, outside App Transport Security) and
 /// URLSession for the HTTPS control server. Every wait responds to task cancellation by closing the connection.
 public struct NetworkCAICTTransport: CAICTTransport {
+    /// Largest control-plane or small-exchange answer accepted.
+    static let responseLimit = 262_144
+
     public init() {}
 
     public func fetch(_ url: URL, userAgent: String) async throws -> Data {
         if url.scheme == "https" {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.timeoutIntervalForRequest = 10; configuration.urlCache = nil
-            configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
-            let session = URLSession(configuration: configuration)
-            defer { session.finishTasksAndInvalidate() }
+            // 200 only, at most 256 KB (refused as soon as it is longer), 10 s for the whole exchange.
             var request = URLRequest(url: url)
             request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else { throw NetworkToolError.unexpectedResponse }
-            guard http.statusCode == 200 else { throw NetworkToolError.httpStatus(http.statusCode) }
-            guard data.count <= 262_144 else { throw NetworkToolError.unexpectedResponse }
-            return data
+            return try await BoundedBody.fetch(request, limit: Self.responseLimit, seconds: 10) { $0 == 200 }
         }
         guard url.scheme == "http", let host = url.host,
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { throw NetworkToolError.unexpectedResponse }
@@ -50,11 +45,7 @@ public struct NetworkCAICTTransport: CAICTTransport {
         try await connection.open(timeout: 5)
         connection.closeAfter(seconds: 10)
         try await connection.send(request)
-        var data = Data()
-        while let chunk = try await connection.receive(maximum: 65_536) {
-            data += chunk
-            guard data.count <= 262_144 else { throw NetworkToolError.unexpectedResponse }
-        }
+        let data = try await BoundedBody.collect(limit: Self.responseLimit) { try await connection.receive(maximum: 65_536) }
         guard let response = HTTPWire.parse(data) else { throw NetworkToolError.unexpectedResponse }
         return response
     }

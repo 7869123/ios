@@ -22,7 +22,9 @@ final class ByteTally: @unchecked Sendable {
 }
 
 /// An endless node connection: a download is answered with "200 OK" and then reads of up to `chunk` bytes, an
-/// upload accepts every byte. Each send and read waits `delayNanoseconds` first and records what moved in `tally`.
+/// upload accepts every byte and answers nothing (a node answers an upload only after the whole declared body, so
+/// reads on an upload connection find nothing new). Each send and read waits `delayNanoseconds` first and records
+/// what moved in `tally`.
 final class FakeDataChannel: CAICTDataChannel, @unchecked Sendable {
     private let lock = NSLock()
     private var pending: Data
@@ -52,7 +54,7 @@ final class FakeDataChannel: CAICTDataChannel, @unchecked Sendable {
 
     func receive(maximum: Int) async throws -> Data? {
         try await Task.sleep(nanoseconds: delayNanoseconds)
-        let data = takeHead(maximum) ?? Data(count: min(maximum, chunk))
+        let data = upload ? Data() : (takeHead(maximum) ?? Data(count: min(maximum, chunk)))
         tally.add(data.count, upload: upload)
         return data
     }
@@ -194,6 +196,28 @@ struct CAICTBudgetTests {
         #expect(requests.used == 90)
         #expect(ByteBudget(limit: -5).isExhausted)
         #expect(ByteBudget(limit: 0).reserve(1) == 0)
+    }
+
+    @Test func takingTheLastByteClosesTheBudget() {
+        // An upload's answer watcher holds 1 byte while the sender takes the rest, then gives its byte back: that
+        // byte must not reopen the budget for another round of crumbs.
+        let budget = ByteBudget(limit: 10)
+        #expect(budget.reserve(4) == 4)
+        #expect(budget.reserve(1) == 1)
+        #expect(budget.reserve(64) == 5)
+        #expect(budget.isExhausted)
+        budget.refund(1)
+        #expect(budget.isExhausted)
+        #expect(budget.reserve(64) == 0)
+        #expect(!budget.reserveAll(1))
+        #expect(budget.used == 9)
+
+        let exact = ByteBudget(limit: 10)
+        #expect(exact.reserveAll(10))
+        exact.refund(3)
+        #expect(exact.isExhausted)
+        #expect(exact.reserve(1) == 0)
+        #expect(exact.used == 7)
     }
 
     @Test func budgetSmallerThanTheRequestSendsNothing() async throws {

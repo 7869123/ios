@@ -115,21 +115,16 @@ public struct EgressLookup: Sendable {
         return IPLookupParsing.ipSB(data)
     }
 
+    /// Largest answer `urlSessionFetch` accepts; a longer one is cut off and refused.
+    static let responseLimit = 65_536
+
     #if canImport(Darwin)
-    /// Plain HTTPS GET without cookies or cache, 64 KB response limit, 10 s timeout.
+    /// Plain HTTPS GET without cookies or cache: 2xx only, at most 64 KB (refused as soon as it is longer, without
+    /// reading the rest), and 10 s for the whole exchange (`BoundedBody`).
     public static let urlSessionFetch: Fetch = { url in
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 10; configuration.urlCache = nil
-        configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
         var request = URLRequest(url: url)
         request.setValue("AIUtility network check", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw NetworkToolError.unexpectedResponse }
-        guard (200...299).contains(http.statusCode) else { throw NetworkToolError.httpStatus(http.statusCode) }
-        guard data.count <= 65_536 else { throw NetworkToolError.unexpectedResponse }
-        return data
+        return try await BoundedBody.fetch(request, limit: EgressLookup.responseLimit, seconds: 10) { (200...299).contains($0) }
     }
     #endif
 }

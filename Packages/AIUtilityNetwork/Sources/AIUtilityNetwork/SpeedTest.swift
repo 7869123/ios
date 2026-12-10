@@ -57,6 +57,22 @@ public struct SpeedTestPlan: Sendable {
         self.maxTotalBytes = maxTotalBytes; self.loadedProbeInterval = loadedProbeInterval
         self.bandwidthPercentile = bandwidthPercentile
     }
+
+    /// Every value finite and in a range the engine can work with (N14): 0...1000 latency probes; at most 20 steps
+    /// per direction, each of 1 byte...1 GB and 0...1000 requests; finish and minimum sample times 0...3600 s; a cap
+    /// of 0 bytes...1 TB; a loaded-probe interval over 0 and at most 60 s; a percentile of 0...1.
+    /// `SpeedTestEngine.run` refuses any other plan before contacting anything.
+    public var isValid: Bool {
+        func steps(_ list: [Step]) -> Bool {
+            list.count <= 20 && list.allSatisfy { (1...1_000_000_000).contains($0.bytes) && (0...1_000).contains($0.count) }
+        }
+        return (0...1_000).contains(latencyProbes) && steps(download) && steps(upload)
+            && finishSeconds.isFinite && (0...3_600).contains(finishSeconds)
+            && minimumSampleSeconds.isFinite && (0...3_600).contains(minimumSampleSeconds)
+            && (0...1_000_000_000_000).contains(maxTotalBytes)
+            && loadedProbeInterval.isFinite && loadedProbeInterval > 0 && loadedProbeInterval <= 60
+            && bandwidthPercentile.isFinite && (0...1).contains(bandwidthPercentile)
+    }
 }
 
 public struct SpeedTestProgress: Sendable, Equatable {
@@ -83,7 +99,8 @@ public struct SpeedTestResult: Sendable, Equatable {
     public let uploadSamples: Int
 }
 
-/// Latency → download (with loaded latency) → upload (with loaded latency). Cancellable at every request.
+/// Latency → download (with loaded latency) → upload (with loaded latency). Cancellable at every request; a Stop
+/// that lands during the last request still ends the run as stopped (no `.finished`, no result).
 public struct SpeedTestEngine: Sendable {
     public let transport: any SpeedTransport
     public let plan: SpeedTestPlan
@@ -91,7 +108,9 @@ public struct SpeedTestEngine: Sendable {
         self.transport = transport; self.plan = plan
     }
 
+    /// A plan that is not `isValid` is refused with `.notConfigured` before the transport is used.
     public func run(progress: @escaping @Sendable (SpeedTestProgress) -> Void = { _ in }) async throws(NetworkToolError) -> SpeedTestResult {
+        guard plan.isValid else { throw .notConfigured }
         do {
             var latencies: [Double] = []
             for index in 0..<max(0, plan.latencyProbes) {
@@ -103,6 +122,8 @@ public struct SpeedTestEngine: Sendable {
             let down = try await direction(.download, steps: plan.download, usage: usage, progress: progress)
             let up = try await direction(.upload, steps: plan.upload, usage: usage, progress: progress)
             let used = await usage.total
+            // Stop during the last request (L03): the request may have finished anyway, the run did not.
+            try Task.checkCancellation()
             let result = SpeedTestResult(
                 latencyMilliseconds: SpeedStatistics.median(latencies), jitterMilliseconds: SpeedStatistics.jitter(latencies),
                 downloadMbps: down.mbps, uploadMbps: up.mbps,
@@ -152,9 +173,13 @@ public struct SpeedTestEngine: Sendable {
                     } else {
                         sample = try await transport.upload(bytes: step.bytes)
                     }
-                    await usage.add(sample.bytes)
-                    slowest = max(slowest, sample.transferSeconds)
-                    if sample.transferSeconds >= plan.minimumSampleSeconds,
+                    await usage.add(max(0, sample.bytes))
+                    try Task.checkCancellation()
+                    // Only a complete transfer is a sample (N12): exactly the requested bytes and a finite,
+                    // non-negative time. Anything else still counts towards the data used, not towards the speed.
+                    let complete = sample.bytes == Int64(step.bytes) && sample.transferSeconds.isFinite && sample.transferSeconds >= 0
+                    if complete { slowest = max(slowest, sample.transferSeconds) }
+                    if complete, sample.transferSeconds >= plan.minimumSampleSeconds,
                        let mbps = SpeedStatistics.megabitsPerSecond(bytes: sample.bytes, seconds: sample.transferSeconds) {
                         speeds.append(mbps); samples += 1
                     }

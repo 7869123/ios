@@ -62,20 +62,109 @@ public enum HTTPWire {
         return Response(status: code, headers: headers, body: Data(body))
     }
 
-    /// Chunked transfer coding: hex size line, data, CRLF, ... ending with a zero-size chunk.
+    /// Chunked transfer coding (RFC 9112 7.1): hex size line (optional extensions after ";"), exactly that many data
+    /// bytes followed by CRLF, ..., then a zero-size chunk, optional trailer lines and the empty line that ends the
+    /// message. Anything else (a size that is not plain hex, data running past the end, a missing CRLF after the data,
+    /// no final empty line) makes the whole body invalid. Lengths are compared with what is left, never added, so no
+    /// declared size can overflow.
     static func dechunk(_ bytes: [UInt8]) -> [UInt8]? {
+        /// Offset of the CR of the first CRLF at or after `start`, nil when no complete line is there.
+        func lineEnd(from start: Int) -> Int? {
+            var end = start
+            while end + 1 < bytes.count {
+                if bytes[end] == 13 && bytes[end + 1] == 10 { return end }
+                end += 1
+            }
+            return nil
+        }
         var out: [UInt8] = [], index = 0
         while true {
-            var lineEnd = index
-            while lineEnd + 1 < bytes.count, !(bytes[lineEnd] == 13 && bytes[lineEnd + 1] == 10) { lineEnd += 1 }
-            guard lineEnd + 1 < bytes.count else { return nil }
-            let sizeText = String(decoding: bytes[index..<lineEnd], as: UTF8.self).split(separator: ";").first.map(String.init) ?? ""
-            guard let size = Int(sizeText.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else { return nil }
-            index = lineEnd + 2
-            if size == 0 { return out }
-            guard index + size <= bytes.count else { return nil }
-            out += bytes[index..<index + size]
-            index += size + 2
+            guard let end = lineEnd(from: index) else { return nil }
+            let line = String(decoding: bytes[index..<end], as: UTF8.self)
+            let sizeText = (line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            // At most 15 hex digits: below 2^60, so the value always fits.
+            guard (1...15).contains(sizeText.count), sizeText.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  let size = Int(sizeText, radix: 16) else { return nil }
+            index = end + 2
+            if size == 0 {
+                // Trailer fields (ignored), then the empty line.
+                while true {
+                    guard let trailerEnd = lineEnd(from: index) else { return nil }
+                    if trailerEnd == index { return out }
+                    index = trailerEnd + 2
+                }
+            }
+            // The data and its CRLF must both be there.
+            guard bytes.count - index >= 2, size <= bytes.count - index - 2 else { return nil }
+            out += bytes[index..<(index + size)]
+            index += size
+            guard bytes[index] == 13, bytes[index + 1] == 10 else { return nil }
+            index += 2
         }
     }
 }
+
+/// A response body read under a byte limit and an overall deadline (N08): a declared length over the limit is refused
+/// before anything is read, the body arrives in pieces and reading stops as soon as one more piece would pass the
+/// limit (peak memory stays near the limit, not at whatever the server sends), and `withDeadline` bounds the whole
+/// exchange, not only the gaps between packets.
+enum BoundedBody {
+    /// Reads `next` until it returns nil. Throws `.unexpectedResponse` when `declaredLength` or the bytes read would
+    /// exceed `limit`; `next` is not called again after that.
+    static func collect(limit: Int, declaredLength: Int64? = nil, next: () async throws -> Data?) async throws -> Data {
+        if let declaredLength, declaredLength > Int64(limit) { throw NetworkToolError.unexpectedResponse }
+        var body = Data()
+        while let chunk = try await next() {
+            guard chunk.count <= limit - body.count else { throw NetworkToolError.unexpectedResponse }
+            body.append(chunk)
+        }
+        return body
+    }
+
+    /// Runs `operation`, or throws `.timeout` once `seconds` have passed and cancels it (the operation must end when
+    /// cancelled: URLSession byte streams and the raw TCP waits do).
+    static func withDeadline<T: Sendable>(seconds: TimeInterval, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let nanoseconds = UInt64((seconds.isFinite ? min(max(0, seconds), 3_600) : 3_600) * 1_000_000_000)
+        return try await withThrowingTaskGroup(of: T.self, returning: T.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: nanoseconds)
+                throw NetworkToolError.timeout
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { throw NetworkToolError.timeout }
+            return first
+        }
+    }
+}
+
+#if canImport(Darwin)
+extension BoundedBody {
+    /// GET through its own ephemeral URLSession (no cookies, no cache). The status must pass `accepts`; the body is
+    /// limited to `limit` bytes and the request is cancelled as soon as it would pass it; connecting, headers and
+    /// body together end after `seconds` (resource timeout and `withDeadline`).
+    static func fetch(_ request: URLRequest, limit: Int, seconds: TimeInterval,
+                      accepts: @escaping @Sendable (Int) -> Bool) async throws -> Data {
+        try await withDeadline(seconds: seconds) {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = seconds; configuration.timeoutIntervalForResource = seconds
+            configuration.urlCache = nil; configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.httpCookieStorage = nil; configuration.httpShouldSetCookies = false
+            let session = URLSession(configuration: configuration)
+            // Cancels whatever is still running (a body past the limit, the deadline): nothing reads on afterwards.
+            defer { session.invalidateAndCancel() }
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw NetworkToolError.unexpectedResponse }
+            guard accepts(http.statusCode) else { throw NetworkToolError.httpStatus(http.statusCode) }
+            let declared = http.expectedContentLength
+            var iterator = bytes.makeAsyncIterator()
+            return try await collect(limit: limit, declaredLength: declared >= 0 ? declared : nil) {
+                var chunk = Data()
+                while chunk.count < 4_096, let byte = try await iterator.next() { chunk.append(byte) }
+                return chunk.isEmpty ? nil : chunk
+            }
+        }
+    }
+}
+#endif

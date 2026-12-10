@@ -215,9 +215,10 @@ public enum CAICT {
 /// not billed traffic: TCP/IP headers, retransmissions, control-server requests, handshake probes and whatever a
 /// node had already sent into the system's receive buffer when a connection is closed are not counted, so the
 /// traffic a carrier bills is somewhat higher than this figure.
-/// Once nothing is left (a `reserve` finds the budget empty, or a request no longer fits in `reserveAll`) the budget
-/// closes: no connection gets anything more (bytes given back afterwards only correct `used`), so every connection
-/// stops instead of reading on or reconnecting for crumbs that other connections give back.
+/// Once nothing is left (a reservation takes the last byte, a `reserve` finds the budget empty, or a request no longer
+/// fits in `reserveAll`) the budget closes: no connection gets anything more (bytes given back afterwards only correct
+/// `used`), so every connection stops instead of reading on or reconnecting for crumbs that other connections give
+/// back (an upload's answer watcher hands its 1-byte reservation back after every empty read).
 public final class ByteBudget: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int64
@@ -238,6 +239,7 @@ public final class ByteBudget: @unchecked Sendable {
         }
         let granted = min(Int64(wanted), available)
         available -= granted
+        if available == 0 { closed = true }
         return Int(granted)
     }
 
@@ -250,6 +252,7 @@ public final class ByteBudget: @unchecked Sendable {
             return false
         }
         available -= Int64(bytes)
+        if available == 0 { closed = true }
         return true
     }
 
@@ -296,6 +299,35 @@ private final class LatencyLog: @unchecked Sendable {
     }
 }
 
+/// One sampling interval of a transfer phase: seconds since the phase started, and the bytes counted in it
+/// (negative when an upload connection's bytes were taken back after a refusal).
+struct CAICTInterval: Sendable, Equatable {
+    let start: TimeInterval
+    let end: TimeInterval
+    let bytes: Int64
+    var seconds: TimeInterval { end - start }
+    var mbps: Double? { SpeedStatistics.megabitsPerSecond(bytes: bytes, seconds: seconds) }
+}
+
+/// Connections of one transfer phase that have not given up, and how many are inside a transfer right now.
+private final class TransferActivity: @unchecked Sendable {
+    private let lock = NSLock()
+    private var alive: Int
+    private var streaming = 0
+    init(connections: Int) { alive = connections }
+    func streamStarted() { lock.lock(); streaming += 1; lock.unlock() }
+    func streamEnded() { lock.lock(); streaming -= 1; lock.unlock() }
+    func connectionEnded() { lock.lock(); alive -= 1; lock.unlock() }
+    var isTransferring: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return streaming > 0
+    }
+    var anyConnection: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return alive > 0
+    }
+}
+
 /// The wire side of the CAICT test (raw TCP on Apple platforms; a fake in tests).
 public protocol CAICTTransport: Sendable {
     /// Control-plane GET (HTTPS through URLSession, plain HTTP through the raw client); body of a 200 answer.
@@ -330,17 +362,7 @@ enum CAICTDataStream {
         guard budget.reserveAll(request.count) else { return }
         try await channel.send(request)
         if let filler, !filler.isEmpty {
-            let preamble = Int64(request.count - (HTTPWire.headerEnd([UInt8](request)) ?? request.count))
-            var sent = preamble
-            while !Task.isCancelled && sent + Int64(filler.count) <= CAICT.uploadDeclaredLength {
-                let granted = budget.reserve(filler.count)
-                guard granted > 0 else { return }
-                // Reserved bytes stay counted even if the send fails: they may have left already.
-                try await channel.send(granted == filler.count ? filler : filler.prefix(granted))
-                sent += Int64(granted)
-                counter.add(granted)
-                if granted < filler.count { return }
-            }
+            try await upload(channel, request: request, filler: filler, counter: counter, budget: budget)
             return
         }
         // Download: check the status line first (a refused key answers 403 with a short page), then count body bytes.
@@ -364,6 +386,91 @@ enum CAICTDataStream {
             guard let chunk = try await receive(channel, granted: granted, budget: budget) else { return }
             counter.add(chunk.count)
         }
+    }
+
+    /// What ended one upload connection.
+    private enum UploadEnd: Sendable {
+        /// The sender stopped (budget, declared length, cancellation).
+        case bodyDone
+        /// The watcher stopped without hearing anything (cancelled, budget empty, read error).
+        case watcherIdle
+        /// The node answered before the body was complete, with this status (0: not a status line).
+        case answered(Int)
+        /// The node closed its side without answering.
+        case peerClosed
+    }
+
+    /// Upload (N09): the body is sent while the node's side is watched. A node answers an upload only after the
+    /// whole declared body, so any answer before that ends the connection: a non-2xx status (a refused key answers
+    /// 403 at once) is a refusal, and the bytes this connection put into `counter` are taken back out, so a refusing
+    /// node cannot produce an upload speed. `counter` counts bytes handed to TCP (sent), not bytes the node
+    /// confirmed: the protocol has no receipt. A node that closes without answering ends the connection; if that
+    /// happens before any body byte was sent it counts as a failure.
+    private static func upload(_ channel: some CAICTDataChannel, request: Data, filler: Data, counter: ByteCounter,
+                               budget: ByteBudget) async throws {
+        let preamble = Int64(request.count - (HTTPWire.headerEnd([UInt8](request)) ?? request.count))
+        let counted = ByteCounter()
+        let end: UploadEnd = try await withThrowingTaskGroup(of: UploadEnd.self, returning: UploadEnd.self) { group in
+            group.addTask {
+                var sent = preamble
+                while !Task.isCancelled && sent + Int64(filler.count) <= CAICT.uploadDeclaredLength {
+                    let granted = budget.reserve(filler.count)
+                    guard granted > 0 else { break }
+                    // Reserved bytes stay counted even if the send fails: they may have left already.
+                    try await channel.send(granted == filler.count ? filler : filler.prefix(granted))
+                    sent += Int64(granted)
+                    counter.add(granted)
+                    counted.add(granted)
+                    if granted < filler.count { break }
+                }
+                return .bodyDone
+            }
+            group.addTask { await CAICTDataStream.watch(channel, budget: budget) }
+            defer { group.cancelAll() }
+            while let event = try await group.next() {
+                if case .watcherIdle = event { continue }
+                return event
+            }
+            return .bodyDone
+        }
+        switch end {
+        case .bodyDone, .watcherIdle:
+            return
+        case .peerClosed:
+            if counted.total == 0 { throw NetworkToolError.network }
+        case .answered(let code):
+            guard (200...299).contains(code) else {
+                counter.add(-Int(counted.total))
+                throw code == 0 ? NetworkToolError.unexpectedResponse : NetworkToolError.httpStatus(code)
+            }
+        }
+    }
+
+    /// Listens on an upload connection for anything the node sends while the body is still going out. One byte is
+    /// reserved at a time until the node says anything, so an idle watcher holds almost none of the shared budget;
+    /// once an answer has started its head is read (within `headLimit`).
+    private static func watch(_ channel: some CAICTDataChannel, budget: ByteBudget) async -> UploadEnd {
+        var head: [UInt8] = []
+        while !Task.isCancelled {
+            let granted = budget.reserve(head.isEmpty ? 1 : headLimit - head.count)
+            guard granted > 0 else { break }
+            let chunk: Data?
+            do {
+                chunk = try await receive(channel, granted: granted, budget: budget)
+            } catch {
+                break
+            }
+            guard let chunk else { return head.isEmpty ? .peerClosed : .answered(HTTPWire.status(ofHead: head) ?? 0) }
+            head += chunk
+            while let end = HTTPWire.headerEnd(head) {
+                let code = HTTPWire.status(ofHead: head) ?? 0
+                // An interim answer (such as an unrequested "100 Continue") is not the node's reply: keep listening.
+                guard (100...199).contains(code) else { return .answered(code) }
+                head.removeFirst(end)
+            }
+            if head.count >= headLimit { return .answered(HTTPWire.status(ofHead: head) ?? 0) }
+        }
+        return head.isEmpty ? .watcherIdle : .answered(HTTPWire.status(ofHead: head) ?? 0)
     }
 
     /// Reads at most the `granted` (reserved) bytes and gives back the part that did not arrive.
@@ -402,17 +509,47 @@ public struct CAICTPlan: Sendable {
     public var downloadShare: Double
     /// Nodes tried for a session, fastest handshake first.
     public var candidates: Int
+    /// Longest wait for the node to answer the session release (connect and reply together).
+    public var releaseTimeout: TimeInterval
 
     public init(latencyProbes: Int = 8, downloadConnections: Int = 8, uploadConnections: Int = 4,
                 downloadSeconds: TimeInterval = 10, uploadSeconds: TimeInterval = 8, warmupSeconds: TimeInterval = 2,
                 sampleInterval: TimeInterval = 0.5, loadedProbeInterval: TimeInterval = 0.5,
-                maxTotalBytes: Int64 = 300_000_000, downloadShare: Double = 0.75, candidates: Int = 4) {
+                maxTotalBytes: Int64 = 300_000_000, downloadShare: Double = 0.75, candidates: Int = 4,
+                releaseTimeout: TimeInterval = 15) {
         self.latencyProbes = latencyProbes; self.downloadConnections = downloadConnections
         self.uploadConnections = uploadConnections; self.downloadSeconds = downloadSeconds
         self.uploadSeconds = uploadSeconds; self.warmupSeconds = warmupSeconds; self.sampleInterval = sampleInterval
         self.loadedProbeInterval = loadedProbeInterval; self.maxTotalBytes = maxTotalBytes
-        self.downloadShare = downloadShare; self.candidates = candidates
+        self.downloadShare = downloadShare; self.candidates = candidates; self.releaseTimeout = releaseTimeout
     }
+
+    /// Every value finite and in a range the engine can work with (N14): 0...100 latency probes, 1...32
+    /// connections per direction, phase lengths over 0 and at most 300 s, warm-up 0...300 s, sampling and probe
+    /// intervals over 0 and at most 60 s, 0 bytes...1 TB in total, download share 0...1, 1...30 candidate nodes,
+    /// release wait over 0 and at most 120 s. `CAICTSpeedTest.run` refuses any other plan before contacting anything.
+    public var isValid: Bool {
+        func seconds(_ value: TimeInterval, max: TimeInterval) -> Bool { value.isFinite && value > 0 && value <= max }
+        return (0...100).contains(latencyProbes)
+            && (1...32).contains(downloadConnections) && (1...32).contains(uploadConnections)
+            && seconds(downloadSeconds, max: 300) && seconds(uploadSeconds, max: 300)
+            && warmupSeconds.isFinite && (0...300).contains(warmupSeconds)
+            && seconds(sampleInterval, max: 60) && seconds(loadedProbeInterval, max: 60)
+            && (0...1_000_000_000_000).contains(maxTotalBytes)
+            && downloadShare.isFinite && (0...1).contains(downloadShare)
+            && (1...30).contains(candidates)
+            && seconds(releaseTimeout, max: 120)
+    }
+}
+
+/// How releasing a session key ended (L02). Carries no key, address or server text.
+public enum CAICTRelease: Sendable, Equatable {
+    /// The node answered the release with 200.
+    case released
+    /// The node answered with another HTTP status; the key may still be held until the node expires it.
+    case refused(status: Int)
+    /// No usable answer: connection failure, unreadable reply, or none within `CAICTPlan.releaseTimeout` (`.timeout`).
+    case failed(NetworkToolError)
 }
 
 public struct CAICTOutcome: Sendable, Equatable {
@@ -421,6 +558,8 @@ public struct CAICTOutcome: Sendable, Equatable {
     public let location: CAICTLocation
     public let downloadPeakMbps: Double?
     public let uploadPeakMbps: Double?
+    /// How the session release ended (also reported through `run(progress:onRelease:)` when the run fails).
+    public var release: CAICTRelease = .released
 }
 
 /// Locate → node list → handshake ranking → session key → latency, download, upload → release the key.
@@ -439,7 +578,12 @@ public struct CAICTSpeedTest: Sendable {
         let key: String
     }
 
-    public func run(progress: @escaping @Sendable (SpeedTestProgress) -> Void = { _ in }) async throws(NetworkToolError) -> CAICTOutcome {
+    /// `onRelease` receives how the session release ended, once, whenever a node granted a key (also when the run
+    /// then fails or is stopped). A plan that is not `isValid` is refused with `.notConfigured` before anything is
+    /// contacted.
+    public func run(progress: @escaping @Sendable (SpeedTestProgress) -> Void = { _ in },
+                    onRelease: @escaping @Sendable (CAICTRelease) -> Void = { _ in }) async throws(NetworkToolError) -> CAICTOutcome {
+        guard plan.isValid else { throw .notConfigured }
         do {
             progress(SpeedTestProgress(phase: .preparing, currentMbps: nil, bytesUsed: 0, completedRequests: 0))
             let location = try await locate()
@@ -455,8 +599,15 @@ public struct CAICTSpeedTest: Sendable {
             // The node now holds a session for this test. Nothing between here and `release` may leave early:
             // `measured` catches everything (including cancellation), so the key is released exactly once.
             let outcome = await measured(session, location: location, progress: progress)
-            await release(session)
-            return try outcome.get()
+            let released = await release(session)
+            onRelease(released)
+            // Stop during the last transfer or during the release still ends as stopped: nothing is published as
+            // finished after it (L03).
+            try Task.checkCancellation()
+            var value = try outcome.get()
+            value.release = released
+            progress(SpeedTestProgress(phase: .finished, currentMbps: nil, bytesUsed: value.result.bytesUsed, completedRequests: 0))
+            return value
         } catch {
             throw Task.isCancelled ? .cancelled : NetworkToolError.classify(error)
         }
@@ -551,12 +702,20 @@ public struct CAICTSpeedTest: Sendable {
         return Int(Date().timeIntervalSince1970)
     }
 
-    /// Runs outside the (possibly cancelled) test task, so the node's quota is freed even after Stop.
-    private func release(_ session: Session) async {
-        let transport = self.transport, node = session.node
+    /// Runs outside the (possibly cancelled) test task, so the node's quota is freed even after Stop. Bounded by
+    /// `plan.releaseTimeout`; the answer is classified without keeping any of it (L02).
+    private func release(_ session: Session) async -> CAICTRelease {
+        let transport = self.transport, node = session.node, seconds = plan.releaseTimeout
         let request = CAICT.releaseRequest(node: node, key: session.key)
-        await Task.detached {
-            _ = try? await transport.exchange(host: node.host, port: node.port, request: request)
+        return await Task.detached { () async -> CAICTRelease in
+            do {
+                let reply = try await BoundedBody.withDeadline(seconds: seconds) {
+                    try await transport.exchange(host: node.host, port: node.port, request: request)
+                }
+                return reply.status == 200 ? .released : .refused(status: reply.status)
+            } catch {
+                return .failed(NetworkToolError.classify(error))
+            }
         }.value
     }
 
@@ -581,7 +740,7 @@ public struct CAICTSpeedTest: Sendable {
             loadedLatencyUploadMilliseconds: SpeedStatistics.median(up.loaded),
             bytesUsed: used, stoppedByDataCap: down.capped || up.capped,
             downloadSamples: down.samples, uploadSamples: up.samples)
-        progress(SpeedTestProgress(phase: .finished, currentMbps: nil, bytesUsed: used, completedRequests: 0))
+        // `.finished` is published by `run`, after the release and a last cancellation check.
         return CAICTOutcome(result: result, node: node, location: location, downloadPeakMbps: down.peak, uploadPeakMbps: up.peak)
     }
 
@@ -596,12 +755,15 @@ public struct CAICTSpeedTest: Sendable {
     }
 
     private struct Sampled: Sendable {
-        var rates: [(elapsed: Double, mbps: Double)] = []
+        var intervals: [CAICTInterval] = []
         var capped = false
     }
 
-    /// Several connections for a fixed time, sampled at an interval: the average after warm-up and the peak.
-    /// All connections draw on one `ByteBudget` of `limit` bytes; the phase ends once it is spent.
+    /// Several connections for a fixed time, sampled at an interval: the time-weighted average after warm-up and
+    /// the fastest interval. All connections draw on one `ByteBudget` of `limit` bytes; the phase ends once it is
+    /// spent, once its time is up, or once every connection has given up (N10). Intervals in which nothing moved
+    /// and no connection was transferring (all waiting to reconnect) are not samples, and a loaded-latency probe
+    /// counts only if data moved around it and a connection was transferring before and after it.
     private func transfer(_ direction: SpeedDirection, node: CAICTNode, key: String, limit: Int64, before: Int64,
                           progress: @escaping @Sendable (SpeedTestProgress) -> Void) async throws -> Transfer {
         guard limit > 0 else { return Transfer(mbps: nil, peak: nil, loaded: [], samples: 0, capped: true, used: 0) }
@@ -611,12 +773,14 @@ public struct CAICTSpeedTest: Sendable {
         let filler: Data? = direction == .upload ? Self.filler : nil
         let phase: SpeedTestProgress.Phase = direction == .download ? .download : .upload
         let counter = ByteCounter(), loaded = LatencyLog(), budget = ByteBudget(limit: limit)
+        let activity = TransferActivity(connections: connections)
         let clock = ContinuousClock()
         let start = clock.now
 
         let sampled = await withTaskGroup(of: Void.self, returning: Sampled.self) { group in
             for _ in 0..<connections {
                 group.addTask {
+                    defer { activity.connectionEnded() }
                     // A node closes the 1 GB stream when it is done: reconnect. Give up after repeated failures,
                     // so a refusing node is not hammered.
                     var failures = 0
@@ -624,56 +788,77 @@ public struct CAICTSpeedTest: Sendable {
                         let now = Int(Date().timeIntervalSince1970)
                         let request = direction == .download ? CAICT.downloadRequest(node: node, key: key, time: now)
                                                              : CAICT.uploadRequest(node: node, key: key, time: now)
+                        activity.streamStarted()
                         do {
                             try await transport.stream(host: node.host, port: node.port, request: request, upload: filler,
                                                        counter: counter, budget: budget)
+                            activity.streamEnded()
                             failures = 0
                         } catch {
+                            activity.streamEnded()
                             if Task.isCancelled || budget.isExhausted { break }
                             failures += 1
-                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            if failures < 3 { try? await Task.sleep(nanoseconds: 500_000_000) }
                         }
                     }
                 }
             }
             group.addTask {
+                var lastBytes = counter.total
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: UInt64(max(0.05, plan.loadedProbeInterval) * 1_000_000_000))
                     guard !Task.isCancelled else { break }
-                    if let value = try? await transport.connectTime(host: node.host, port: node.port) { loaded.append(value * 1000) }
+                    let loadedBefore = activity.isTransferring
+                    let value = try? await transport.connectTime(host: node.host, port: node.port)
+                    let total = counter.total
+                    // Not a loaded probe during a stall, a reconnect pause or after every connection gave up.
+                    if let value, loadedBefore, activity.isTransferring, total != lastBytes { loaded.append(value * 1000) }
+                    lastBytes = total
                 }
             }
             var state = Sampled()
             var lastBytes: Int64 = 0
-            var lastTime = start
+            var lastElapsed = 0.0
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(max(0.02, plan.sampleInterval) * 1_000_000_000))
-                let now = clock.now
+                let elapsed = (clock.now - start).timeInterval
                 let total = counter.total
-                let elapsed = (now - start).timeInterval
-                let mbps = SpeedStatistics.megabitsPerSecond(bytes: total - lastBytes, seconds: (now - lastTime).timeInterval)
-                if let mbps { state.rates.append((elapsed, mbps)) }
+                let interval = CAICTInterval(start: lastElapsed, end: elapsed, bytes: total - lastBytes)
                 lastBytes = total
-                lastTime = now
-                progress(SpeedTestProgress(phase: phase, currentMbps: mbps, bytesUsed: before + budget.used,
-                                           completedRequests: state.rates.count))
+                lastElapsed = elapsed
+                if interval.seconds > 0 && (interval.bytes != 0 || activity.isTransferring) { state.intervals.append(interval) }
+                progress(SpeedTestProgress(phase: phase, currentMbps: interval.mbps, bytesUsed: before + budget.used,
+                                           completedRequests: state.intervals.count))
                 // The budget already stopped every connection; this only ends the phase.
                 if budget.isExhausted { state.capped = true; break }
                 if elapsed >= seconds { break }
                 // Nothing at all after a few seconds: every connection was refused.
                 if total == 0 && elapsed >= min(seconds, 4) { break }
+                // Every connection gave up: what follows would only be idle time.
+                if !activity.anyConnection { break }
             }
             group.cancelAll()
             return state
         }
         let moved = counter.total
         try Task.checkCancellation()
-        if moved == 0 && direction == .download { throw NetworkToolError.unexpectedResponse }
-        let steady = sampled.rates.filter { $0.elapsed > plan.warmupSeconds }
-        let used = (steady.isEmpty ? sampled.rates : steady).map(\.mbps)
-        let mean = used.isEmpty || moved == 0 ? nil : used.reduce(0, +) / Double(used.count)
-        return Transfer(mbps: mean, peak: moved == 0 ? nil : sampled.rates.map(\.mbps).max(), loaded: loaded.all,
-                        samples: used.count, capped: sampled.capped || budget.isExhausted, used: budget.used)
+        if moved <= 0 && direction == .download { throw NetworkToolError.unexpectedResponse }
+        let summary = Self.summarize(sampled.intervals, warmup: plan.warmupSeconds)
+        return Transfer(mbps: moved > 0 ? summary.mean : nil, peak: moved > 0 ? summary.peak : nil, loaded: loaded.all,
+                        samples: summary.samples, capped: sampled.capped || budget.isExhausted, used: budget.used)
+    }
+
+    /// Time-weighted average of the intervals after warm-up (all intervals when the phase ended earlier): their
+    /// bytes over their seconds, so a late or long interval weighs by its length (N10). Also the fastest interval
+    /// and how many intervals the average covers.
+    static func summarize(_ intervals: [CAICTInterval], warmup: TimeInterval) -> (mean: Double?, peak: Double?, samples: Int) {
+        let valid = intervals.filter { $0.seconds > 0 && $0.seconds.isFinite }
+        let steady = valid.filter { $0.end > warmup }
+        let used = steady.isEmpty ? valid : steady
+        let bytes = used.reduce(Int64(0)) { $0 + $1.bytes }
+        let seconds = used.reduce(0.0) { $0 + $1.seconds }
+        let mean = used.isEmpty ? nil : SpeedStatistics.megabitsPerSecond(bytes: max(0, bytes), seconds: seconds)
+        return (mean, valid.compactMap(\.mbps).max(), used.count)
     }
 
     /// 64 KB of random bytes, sent repeatedly (random so nothing on the path can compress it).
