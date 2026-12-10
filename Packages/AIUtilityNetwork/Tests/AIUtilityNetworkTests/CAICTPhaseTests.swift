@@ -354,9 +354,11 @@ struct CAICTPhaseTests {
         // Neither phase waited out its 10 s once nothing was left trying.
         #expect((clock.now - start).timeInterval < 6)
         // The idle time after the failures is not averaged in: the average stays close to the rate while data moved.
+        // Averaging the ~1.2 s of failures in would put it near 0.2 / 1.4 ≈ 0.14 of the peak; 0.25 keeps that case
+        // failing while leaving room for scheduler jitter in the 0.2 s window (a CI run measured 0.394 once).
         let mean = try #require(outcome.result.downloadMbps)
         let peak = try #require(outcome.downloadPeakMbps)
-        #expect(mean >= peak * 0.4)
+        #expect(mean >= peak * 0.25)
         #expect(outcome.result.uploadMbps == nil)
         #expect(fake.releaseCount == 1)
     }
