@@ -9,7 +9,20 @@ import FoundationNetworking
 
 public protocol ReverseImageSearchProvider: Sendable {
     var service: ReverseSearchService { get }
-    func search(image: Data) async throws(MediaError) -> [ReverseSearchMatch]
+    /// An answer the service could not have produced normally (fields missing, unknown status) throws instead of
+    /// being read as "no matches"; a partial answer keeps its matches and says so in `isComplete`.
+    func search(image: Data) async throws(MediaError) -> ReverseSearchResult
+}
+
+/// Matches of one search, best first, and whether every source the service searched answered.
+public struct ReverseSearchResult: Sendable, Hashable {
+    public let matches: [ReverseSearchMatch]
+    /// False when the service reported that some of its indexes or sources failed or answered only partly: the
+    /// matches shown are real, but an empty or short list does not mean that nothing similar exists.
+    public let isComplete: Bool
+    public init(matches: [ReverseSearchMatch], isComplete: Bool) {
+        self.matches = matches; self.isComplete = isComplete
+    }
 }
 
 public enum ReverseSearchService: String, Sendable, Codable { case sauceNAO, soutubot }
@@ -54,7 +67,7 @@ public struct SauceNAOProvider: ReverseImageSearchProvider {
         self.maxResults = min(16, max(1, maxResults))
     }
 
-    public func search(image: Data) async throws(MediaError) -> [ReverseSearchMatch] {
+    public func search(image: Data) async throws(MediaError) -> ReverseSearchResult {
         guard !image.isEmpty else { throw .invalidInput }
         guard image.count <= Self.maxUploadBytes else { throw .resourceLimitExceeded }
         guard let format = Self.imageFormat(image) else { throw .unsupportedFormat }
@@ -88,10 +101,15 @@ public struct SauceNAOProvider: ReverseImageSearchProvider {
         catch let error as MediaError { throw error }
         catch { throw MediaError.safe(error) }
         guard !Task.isCancelled else { throw .cancelled }
-        return try parse(status: reply.status, data: reply.body)
+        return try parseReply(status: reply.status, data: reply.body)
     }
 
+    /// Matches only, for diagnostics; the app uses `parseReply`, which also reports partial answers.
     func parse(status: Int, data: Data) throws(MediaError) -> [ReverseSearchMatch] {
+        try parseReply(status: status, data: data).matches
+    }
+
+    func parseReply(status: Int, data: Data) throws(MediaError) -> ReverseSearchResult {
         switch status {
         case 200: break
         case 401, 403: throw .accessRestricted(.permission) // Key rejected.
@@ -108,10 +126,16 @@ public struct SauceNAOProvider: ReverseImageSearchProvider {
             if response.header.short_remaining == 0 || response.header.long_remaining == 0 { throw .rateLimited(retryAfter: nil) }
             throw .unsupportedFormat
         }
+        // A successful header without a results list is not "no matches": the answer's shape changed. An empty list
+        // is only accepted as such when the header itself says nothing was returned.
+        let results: [SauceNAOResponse.Result]
+        if let list = response.results { results = list }
+        else if response.header.results_returned == 0 { results = [] }
+        else { throw .parsingChanged }
         var matches: [ReverseSearchMatch] = []
-        for result in response.results ?? [] {
-            let similarity = result.header.similarity.flatMap(Double.init)
-            if let similarity, similarity < minimumSimilarity { continue }
+        for result in results {
+            // Only a finite score within 0...100 can pass the threshold; a missing or unreadable one is not a match.
+            guard let similarity = Self.score(result.header.similarity), similarity >= minimumSimilarity else { continue }
             var links: [URL] = []
             for text in (result.data.ext_urls ?? []) + [result.data.source].compactMap({ $0 }) {
                 guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
@@ -125,9 +149,19 @@ public struct SauceNAOProvider: ReverseImageSearchProvider {
                                               title: Self.clean(result.data.title),
                                               author: Self.clean(result.data.member_name ?? result.data.author_name ?? result.data.creator?.text),
                                               links: links, thumbnail: thumbnail))
-            if matches.count == maxResults { break }
+            if matches.count == 200 { break } // Bound the work; the response order is not guaranteed best-first.
         }
-        return matches.sorted { ($0.similarity ?? 0) > ($1.similarity ?? 0) }
+        // Sort before cutting to maxResults, so a high score late in the response is not dropped.
+        let best = Array(matches.sorted { ($0.similarity ?? 0) > ($1.similarity ?? 0) }.prefix(maxResults))
+        // Each searched index reports its own status; any non-zero one means that index did not answer.
+        return ReverseSearchResult(matches: best, isComplete: (response.header.index?.failed ?? 0) == 0)
+    }
+
+    /// SauceNAO sends the similarity as a percentage string.
+    static func score(_ text: String?) -> Double? {
+        guard let text, let value = Double(text.trimmingCharacters(in: .whitespaces)), value.isFinite, (0...100).contains(value)
+        else { return nil }
+        return value
     }
 
     /// Format check also used by the App before saving a key.
@@ -151,7 +185,21 @@ public struct SauceNAOProvider: ReverseImageSearchProvider {
 }
 
 private struct SauceNAOResponse: Decodable {
-    struct Header: Decodable { let status: Int; let short_remaining: Int?; let long_remaining: Int? }
+    struct Header: Decodable {
+        let status: Int; let short_remaining: Int?; let long_remaining: Int?
+        let results_returned: Int?
+        let index: IndexStatuses?
+    }
+    /// `header.index` maps each searched index to `{"status": 0, ...}`. Read leniently: an unexpected shape is
+    /// counted as nothing known about failures rather than failing the whole answer.
+    struct IndexStatuses: Decodable {
+        struct Entry: Decodable { let status: Int? }
+        let failed: Int
+        init(from decoder: any Decoder) throws {
+            let entries = (try? decoder.singleValueContainer().decode([String: Entry].self)) ?? [:]
+            failed = entries.values.filter { ($0.status ?? 0) != 0 }.count
+        }
+    }
     struct Result: Decodable {
         struct Header: Decodable { let similarity: String?; let thumbnail: String?; let index_name: String? }
         struct Body: Decodable {
@@ -188,11 +236,30 @@ struct SearchReply: Sendable {
 }
 
 protocol SearchUploadTransport: Sendable {
+    /// Must stop receiving, and throw `.resourceLimitExceeded`, as soon as the body passes `maxResponseBytes`.
     func post(_ request: URLRequest, body: Data, maxResponseBytes: Int) async throws -> SearchReply
 }
 
+/// Collects a response body while it arrives and stops at the first byte past `limit`, so the cap bounds the
+/// memory used while receiving, not only what is parsed afterwards. A declared length over the cap fails at once.
+enum BoundedBody {
+    static func collect<Bytes: AsyncSequence>(_ bytes: Bytes, declaredLength: Int64, limit: Int) async throws -> Data
+    where Bytes.Element == UInt8 {
+        guard limit >= 0 else { throw MediaError.invalidInput }
+        if declaredLength > Int64(limit) { throw MediaError.resourceLimitExceeded }
+        var data = Data()
+        data.reserveCapacity(declaredLength > 0 ? Int(declaredLength) : min(limit, 64 * 1024))
+        for try await byte in bytes {
+            guard data.count < limit else { throw MediaError.resourceLimitExceeded }
+            data.append(byte)
+        }
+        return data
+    }
+}
+
 #if canImport(Darwin)
-/// Ephemeral session: no cookies, cache or stored credentials; redirects are not followed.
+/// Ephemeral session: no cookies, cache or stored credentials; redirects are not followed. The response is
+/// streamed and the transfer cancelled once it passes `maxResponseBytes`.
 struct URLSessionSearchTransport: SearchUploadTransport {
     final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -204,11 +271,17 @@ struct URLSessionSearchTransport: SearchUploadTransport {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
-        let session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.upload(for: request, from: body)
-        guard let http = response as? HTTPURLResponse else { throw MediaError.network }
-        guard data.count <= maxResponseBytes else { throw MediaError.resourceLimitExceeded }
+        let delegate = NoRedirect()
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        // Also cancels a transfer stopped early at the size cap.
+        defer { session.invalidateAndCancel() }
+        var upload = request
+        upload.httpBody = body
+        let (bytes, response) = try await session.bytes(for: upload, delegate: delegate)
+        guard let http = response as? HTTPURLResponse else { bytes.task.cancel(); throw MediaError.network }
+        let data: Data
+        do { data = try await BoundedBody.collect(bytes, declaredLength: http.expectedContentLength, limit: maxResponseBytes) }
+        catch { bytes.task.cancel(); throw error }
         var headers: [String: String] = [:]
         for (key, value) in http.allHeaderFields {
             if let key = key as? String { headers[key.lowercased()] = String(describing: value) }

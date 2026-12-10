@@ -39,6 +39,31 @@ struct ContainerTextTests {
         #expect(ContainerText.hasText(jpeg))
         #expect(try #require(ContainerText.removingText(jpeg)) == Data([0xFF, 0xD8] + app0 + scan))
     }
+    @Test func jpegCommentsAfterTheFirstScanAreFoundAndRemoved() throws {
+        let app0: [UInt8] = [0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46]
+        // First scan with a stuffed 0xFF and a restart marker inside its data, then a comment between progressive scans.
+        let scan1: [UInt8] = [0xFF, 0xDA, 0x00, 0x02, 0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD0, 0x33]
+        let comment: [UInt8] = [0xFF, 0xFE, 0x00, 0x07] + Array("hello".utf8)
+        let scan2: [UInt8] = [0xFF, 0xDA, 0x00, 0x02, 0x44]
+        let eoi: [UInt8] = [0xFF, 0xD9]
+        let jpeg = Data([0xFF, 0xD8] + app0 + scan1 + comment + scan2 + eoi)
+        #expect(ContainerText.inspect(jpeg) == .found)
+        let stripped = try #require(ContainerText.removingText(jpeg))
+        #expect(stripped == Data([0xFF, 0xD8] + app0 + scan1 + scan2 + eoi))
+        #expect(ContainerText.inspect(stripped) == .notFound)
+    }
+    @Test func incompleteOrTrailingContainersAreNeverCalledClean() {
+        let app0: [UInt8] = [0xFF, 0xE0, 0x00, 0x04, 0x4A, 0x46]
+        let scan: [UInt8] = [0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22]
+        #expect(ContainerText.inspect(Data([0xFF, 0xD8] + app0 + scan)) == .unknown)                       // cut short
+        #expect(ContainerText.inspect(Data([0xFF, 0xD8] + app0 + scan + [0xFF, 0xD9, 1, 2, 3])) == .unknown) // data after EOI
+        #expect(ContainerText.inspect(Data([0xFF, 0xD8] + app0 + scan + [0xFF, 0xD9])) == .notFound)
+        let ihdr = chunk("IHDR", Array(repeating: 1, count: 13))
+        #expect(ContainerText.inspect(Data(signature + ihdr)) == .unknown)                                 // no IEND
+        #expect(ContainerText.inspect(Data(signature + ihdr + chunk("IEND", []) + [1, 2])) == .unknown)     // data after IEND
+        #expect(ContainerText.inspect(Data(signature + ihdr + chunk("IEND", []))) == .notFound)
+        #expect(ContainerText.inspect(Data("GIF89a".utf8)) == nil)                                          // not applicable
+    }
     @Test func malformedOrOtherFormatsAreLeftAlone() {
         #expect(ContainerText.removingText(Data("not an image".utf8)) == nil)
         // A chunk length running past the end of the file is malformed: nothing is removed.
@@ -62,7 +87,7 @@ import ImageIO
     var bytes = [UInt8](data as Data)
     bytes.insert(contentsOf: chunk("tEXt", Array("parameters".utf8) + [0] + Array("fixture prompt".utf8)), at: bytes.count - 12)
     let result = try await rewriteFingerprint(Data(bytes), options: FingerprintOptions(method: .stripMetadata))
-    #expect(result.metadataRemoved)
+    #expect(result.metadataRemoved && result.metadata == .removed)
     #expect(result.data.range(of: Data("fixture prompt".utf8)) == nil)
     let decoded = try #require(CGImageSourceCreateWithData(result.data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) })
     #expect(decoded.width == 32 && decoded.height == 32)

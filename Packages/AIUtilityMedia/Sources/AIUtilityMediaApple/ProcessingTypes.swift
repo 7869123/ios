@@ -134,14 +134,49 @@ public struct FingerprintOptions: Sendable, Hashable {
     }
 }
 
+/// What the metadata check verified on the new file. The check covers the common identifying fields ImageIO reports
+/// (EXIF, GPS, TIFF, IPTC, XMP, maker notes...) on every frame and at file level, plus PNG text chunks and JPEG
+/// comments; it never claims more than that.
+public enum MetadataCheck: Sendable, Hashable {
+    /// Identifying metadata was detected in the input; the output was checked completely and none was detected.
+    case removed
+    /// The output was checked completely and none was detected. None was detected in the input either, or the input
+    /// could not be checked completely (nothing is then claimed about what it held).
+    case noneFound
+    /// Identifying metadata is still detected in the output.
+    case stillPresent
+    /// The output could not be checked completely (a frame that could not be read, a container that could not be
+    /// walked to its end, data after its end marker): no claim either way.
+    case unverified
+}
+
 public struct FingerprintResult: Sendable, Hashable {
     public let data: Data
     /// Container type identifier of the output, e.g. "public.jpeg".
     public let typeIdentifier: String
     /// False when the output is byte-identical to the input (already normalised); not an error.
     public let bytesChanged: Bool
-    /// True only when the input carried removable metadata and the output no longer does.
-    public let metadataRemoved: Bool
+    public let metadata: MetadataCheck
+    /// True only when the input carried removable metadata and the output was verified without it.
+    public var metadataRemoved: Bool { metadata == .removed }
+}
+
+/// One inspection's outcome. `.unknown` is never treated as clean.
+enum MetadataFinding: Sendable, Equatable {
+    case found, notFound, unknown
+    /// Anything found wins; otherwise one incomplete check makes the whole result incomplete.
+    static func combine(_ findings: [MetadataFinding]) -> MetadataFinding {
+        if findings.contains(.found) { return .found }
+        return findings.contains(.unknown) ? .unknown : .notFound
+    }
+    /// The verdict reported for an output, given what was seen in the input.
+    static func verdict(input: MetadataFinding, output: MetadataFinding) -> MetadataCheck {
+        switch output {
+        case .found: .stillPresent
+        case .unknown: .unverified
+        case .notFound: input == .found ? .removed : .noneFound
+        }
+    }
 }
 
 // MARK: - Validation shared by all platforms
@@ -154,14 +189,18 @@ enum ProcessingValidation {
         guard imageCount <= options.limits.maxImageCount else { throw .resourceLimitExceeded }
     }
 
-    static func check(_ options: GIFOptions) throws(MediaError) {
+    /// Returns the frame plan, built once: the frame count is bounded before any frame is listed, so a large custom
+    /// duration limit cannot make the check itself enumerate an unbounded timeline.
+    @discardableResult
+    static func check(_ options: GIFOptions) throws(MediaError) -> [GIFTimeline.Frame] {
         guard options.start.isFinite, options.duration.isFinite, options.start >= 0, options.duration > 0,
               options.fps > 0, options.fps <= 50, options.maxWidth > 0, options.loopCount >= 0 else { throw .invalidInput }
         guard options.duration <= options.limits.maxGIFDuration,
-              GIFTimeline.plan(duration: options.duration, fps: options.fps).count <= options.limits.maxGIFFrames
+              let plan = GIFTimeline.plan(duration: options.duration, fps: options.fps, maxFrames: options.limits.maxGIFFrames)
         else { throw .resourceLimitExceeded }
         // A clip shorter than 0.02 s cannot be expressed as a GIF frame.
-        guard !GIFTimeline.plan(duration: options.duration, fps: options.fps).isEmpty else { throw .unsupportedFormat }
+        guard !plan.isEmpty else { throw .unsupportedFormat }
+        return plan
     }
 
     static func check(_ options: FingerprintOptions, inputBytes: Int) throws(MediaError) {
@@ -179,7 +218,16 @@ enum GIFTimeline {
     struct Frame: Equatable { let offset: Double; let delayCentiseconds: Int }
 
     static func plan(duration: Double, fps: Int) -> [Frame] {
-        guard duration.isFinite, duration > 0, fps > 0 else { return [] }
+        plan(duration: duration, fps: fps, maxFrames: .max) ?? []
+    }
+
+    /// nil when the plan would have more than `maxFrames` frames; decided from the frame count before any frame is
+    /// listed (one extra offset is allowed, as a too-short trailing frame may still merge into the previous one).
+    static func plan(duration: Double, fps: Int, maxFrames: Int) -> [Frame]? {
+        guard duration.isFinite, duration > 0, fps > 0, maxFrames >= 0 else { return [] }
+        // Offsets n / fps strictly before duration - 1e-9: at most ceil(duration * fps) of them.
+        let bound = (duration * Double(fps)).rounded(.up)
+        if maxFrames < Int.max - 1, bound > Double(maxFrames + 1) { return nil }
         var offsets: [Double] = []
         var n = 0
         while true {
@@ -200,7 +248,7 @@ enum GIFTimeline {
             frames.append(Frame(offset: previous.offset, delayCentiseconds: previous.delayCentiseconds + last.delayCentiseconds))
         }
         if frames.count == 1, frames[0].delayCentiseconds < 2 { return [] }
-        return frames
+        return frames.count <= maxFrames ? frames : nil
     }
 }
 

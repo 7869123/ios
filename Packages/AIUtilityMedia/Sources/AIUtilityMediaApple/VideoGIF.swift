@@ -9,9 +9,17 @@ import ImageIO
 /// Converts a clip of a local video (already copied into the app sandbox by the UI) into a new GIF in
 /// `outputDirectory`. Frames are taken at exactly `start + n / fps` with the track's orientation
 /// applied, scaled down to `maxWidth` (never up), without audio. The input file is only read.
-/// On error or cancellation nothing is written and no result is returned.
+/// On error or cancellation nothing is written and no result is returned. The commit point is the single
+/// write of the finished file: cancellation is checked right before it, and once it is written the result stands.
 public func makeGIF(fromVideo url: URL, outputDirectory: URL, options: GIFOptions) async throws(MediaError) -> GIFResult {
-    try ProcessingValidation.check(options)
+    try await makeGIF(fromVideo: url, outputDirectory: outputDirectory, options: options, beforeCommit: {})
+}
+
+/// `beforeCommit` runs after every check, just before the last cancellation check and the write (tests).
+func makeGIF(fromVideo url: URL, outputDirectory: URL, options: GIFOptions,
+             beforeCommit: () -> Void) async throws(MediaError) -> GIFResult {
+    // The frame plan is built once, with its size bounded, and reused below.
+    let plan = try ProcessingValidation.check(options)
     guard url.isFileURL, outputDirectory.isFileURL else { throw .invalidURL }
     let inputValues = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
     guard inputValues?.isRegularFile == true, let inputSize = inputValues?.fileSize else { throw .notFound }
@@ -40,7 +48,6 @@ public func makeGIF(fromVideo url: URL, outputDirectory: URL, options: GIFOption
     }
     try ImageIOSupport.checkPixels(width: sourceSize.width, height: sourceSize.height, limits: options.limits)
 
-    let plan = GIFTimeline.plan(duration: options.duration, fps: options.fps)
     // Long, wide clips are scaled down evenly to fit the memory bound instead of failing (GIFResult reports the size).
     let pixelSize = GIFBudget.frameSize(sourceSize, frames: plan.count, maxTotalPixels: options.limits.maxGIFTotalPixels)
     let generator = AVAssetImageGenerator(asset: asset)
@@ -60,6 +67,8 @@ public func makeGIF(fromVideo url: URL, outputDirectory: URL, options: GIFOption
           summary.width == pixelSize.width, summary.height == pixelSize.height
     else { throw .unsupportedFormat }
     guard Int64(data.count) <= options.limits.maxOutputBytes else { throw .resourceLimitExceeded }
+    beforeCommit()
+    guard !Task.isCancelled else { throw .cancelled } // Last point at which cancelling leaves no file.
     // A fresh UUID name never collides with an existing file; .atomic cannot be combined with .withoutOverwriting.
     let finalURL = outputDirectory.appendingPathComponent(UUID().uuidString.lowercased() + ".gif")
     do { try data.write(to: finalURL, options: .atomic) }

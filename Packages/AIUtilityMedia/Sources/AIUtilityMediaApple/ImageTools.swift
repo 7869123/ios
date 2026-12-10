@@ -16,11 +16,16 @@ import CoreGraphics
 import ImageIO
 
 /// Joins images in input order after applying each image's orientation. Inputs are never modified;
-/// only one decoded input is held at a time next to the output canvas.
+/// only one decoded input is held at a time next to the output canvas, and each is decoded at the size it
+/// takes on the canvas (never larger than the input), so a scaled-down canvas does not decode full-size photos.
+/// Peak memory is therefore about the canvas plus one placed image plus the encoded output.
 public func stitchImages(_ images: [Data], options: StitchOptions = .init()) async throws(MediaError) -> ImageResult {
     try ProcessingValidation.check(options, imageCount: images.count)
-    let totalBytes = images.reduce(Int64(0)) { $0 + Int64($1.count) }
-    guard totalBytes <= options.limits.maxInputBytes else { throw .resourceLimitExceeded }
+    var totalBytes: Int64 = 0
+    for data in images {
+        totalBytes += Int64(data.count)
+        guard totalBytes <= options.limits.maxInputBytes else { throw .resourceLimitExceeded }
+    }
 
     var sources: [ImageIOSupport.Source] = []
     for data in images {
@@ -41,7 +46,7 @@ public func stitchImages(_ images: [Data], options: StitchOptions = .init()) asy
     let context = try ImageIOSupport.context(width: geometry.width, height: geometry.height, background: options.background)
     for (source, frame) in zip(sources, geometry.frames) {
         guard !Task.isCancelled else { throw .cancelled }
-        let image = try ImageIOSupport.orientedImage(source)
+        let image = try ImageIOSupport.orientedImage(source, fitting: max(frame.width, frame.height))
         // Core Graphics has a bottom-left origin.
         context.draw(image, in: CGRect(x: frame.x, y: geometry.height - frame.y - frame.height,
                                        width: frame.width, height: frame.height))
@@ -75,7 +80,7 @@ public func rewriteFingerprint(_ image: Data, options: FingerprintOptions) async
     try ProcessingValidation.check(options, inputBytes: image.count)
     let source = try ImageIOSupport.open(image, limits: options.limits)
     guard !Task.isCancelled else { throw .cancelled }
-    let hadMetadata = MetadataInspector.hasRemovableMetadata(source.cgSource) || ContainerText.hasText(image)
+    let inputFinding = MetadataInspector.inspect(image, source: source.cgSource)
     let output: Data
     let outputType: String
     switch options.method {
@@ -84,9 +89,10 @@ public func rewriteFingerprint(_ image: Data, options: FingerprintOptions) async
         let copied = try ImageIOSupport.losslessStrip(source)
         output = ContainerText.removingText(copied) ?? copied
         outputType = source.typeIdentifier
-        // Never report a strip that left identifying metadata behind.
+        // Never return a strip that left identifying metadata behind or lost frames (each frame is checked below).
         guard let check = CGImageSourceCreateWithData(output as CFData, nil),
-              !MetadataInspector.hasRemovableMetadata(check), !ContainerText.hasText(output) else { throw .unsupportedFormat }
+              CGImageSourceGetCount(check) == CGImageSourceGetCount(source.cgSource),
+              MetadataInspector.inspect(output, source: check) != .found else { throw .unsupportedFormat }
     case .reencode:
         guard CGImageSourceGetCount(source.cgSource) == 1 else { throw .unsupportedFormat } // Would keep 1 frame only.
         // PNG and JPEG keep their format; other photos (HEIC, WebP...) become JPEG, not a PNG many times larger.
@@ -109,10 +115,10 @@ public func rewriteFingerprint(_ image: Data, options: FingerprintOptions) async
     }
     guard !Task.isCancelled else { throw .cancelled }
     guard !output.isEmpty, Int64(output.count) <= options.limits.maxOutputBytes else { throw .resourceLimitExceeded }
-    let stillHasMetadata = (CGImageSourceCreateWithData(output as CFData, nil).map(MetadataInspector.hasRemovableMetadata) ?? true)
-        || ContainerText.hasText(output)
+    // An output that cannot be opened or fully checked is reported as unverified, never as clean.
+    let outputFinding = CGImageSourceCreateWithData(output as CFData, nil).map { MetadataInspector.inspect(output, source: $0) } ?? .unknown
     return FingerprintResult(data: output, typeIdentifier: outputType, bytesChanged: output != image,
-                             metadataRemoved: hadMetadata && !stillHasMetadata)
+                             metadata: MetadataFinding.verdict(input: inputFinding, output: outputFinding))
 }
 
 enum ImageIOSupport {
@@ -149,6 +155,24 @@ enum ImageIOSupport {
         guard width > 0, height > 0, !pixels.overflow, pixels.partialValue <= limits.maxPixels else {
             throw .resourceLimitExceeded
         }
+    }
+
+    /// Decode with the EXIF orientation applied whose longer side is at most `maxPixelSize`: ImageIO decodes straight
+    /// to the smaller size (its thumbnail path) instead of decoding full size and scaling afterwards. A size at or above
+    /// the image's own is a full-size decode.
+    static func orientedImage(_ source: Source, fitting maxPixelSize: Int) throws(MediaError) -> CGImage {
+        guard maxPixelSize > 0 else { throw .invalidInput }
+        guard maxPixelSize < max(source.width, source.height) else { return try orientedImage(source) }
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                        kCGImageSourceCreateThumbnailWithTransform: true,
+                                        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                                        kCGImageSourceShouldCacheImmediately: true]
+        // No exact-size check: callers draw the image into its frame (or redraw it with `fitted`), so an ImageIO
+        // rounding difference must not fail an otherwise good image.
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source.cgSource, 0, options as CFDictionary),
+              image.width > 0, image.height > 0
+        else { throw .unsupportedFormat }
+        return image
     }
 
     /// Full-size decode with the EXIF orientation applied (ImageIO's own transform, no size cap).
@@ -233,26 +257,54 @@ enum MetadataInspector {
                                             "{MakerNikon}", "{MakerMinolta}", "{MakerFuji}", "{MakerOlympus}",
                                             "{MakerPentax}", "{CIFF}", "{8BIM}", "{DNG}"]
 
-    static func hasRemovableMetadata(_ source: CGImageSource) -> Bool {
-        guard CGImageSourceGetCount(source) > 0,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] else { return false }
+    /// More frames than this are not checked one by one: the result is then `.unknown`, never clean.
+    static let maxInspectedFrames = 10_000
+
+    /// True unless every frame was checked and nothing identifying was detected (an incomplete check counts as true).
+    static func hasRemovableMetadata(_ source: CGImageSource) -> Bool { inspect(source) != .notFound }
+
+    /// ImageIO's view (file level and every frame) combined with the container text check of the same bytes.
+    static func inspect(_ data: Data, source: CGImageSource) -> MetadataFinding {
+        MetadataFinding.combine([inspect(source), ContainerText.inspect(data) ?? .notFound])
+    }
+
+    /// Checks the file-level properties and every frame's properties and XMP, not only the first frame.
+    /// `.unknown` when there is no frame, too many frames, or a frame's properties cannot be read.
+    static func inspect(_ source: CGImageSource) -> MetadataFinding {
+        let count = CGImageSourceGetCount(source)
+        guard count > 0, count <= maxInspectedFrames else { return .unknown }
+        if let file = CGImageSourceCopyProperties(source, nil) as? [String: Any], identifying(file) { return .found }
+        var complete = true
+        for index in 0..<count {
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any] else {
+                complete = false; continue
+            }
+            if identifying(properties) { return .found }
+            if let metadata = CGImageSourceCopyMetadataAtIndex(source, index, nil), identifying(metadata) { return .found }
+        }
+        return complete ? .notFound : .unknown
+    }
+
+    private static func identifying(_ properties: [String: Any]) -> Bool {
         for name in wholeDictionaries {
             if let dictionary = properties[name] as? [String: Any], !dictionary.isEmpty { return true }
         }
         for (name, keys) in identifyingKeys {
             if let dictionary = properties[name] as? [String: Any], !keys.isDisjoint(with: dictionary.keys) { return true }
         }
-        // Any XMP tag beyond orientation (for example a description or creator).
-        if let metadata = CGImageSourceCopyMetadataAtIndex(source, 0, nil),
-           let tags = CGImageMetadataCopyTags(metadata) as? [CGImageMetadataTag] {
-            for tag in tags {
-                let name = CGImageMetadataTagCopyName(tag) as String? ?? ""
-                let prefix = CGImageMetadataTagCopyPrefix(tag) as String? ?? ""
-                if prefix == "tiff" && name == "Orientation" { continue }
-                if prefix == "exif" && ["PixelXDimension", "PixelYDimension", "ColorSpace"].contains(name) { continue }
-                if prefix == "tiff" && ["XResolution", "YResolution", "ResolutionUnit"].contains(name) { continue }
-                if ["xmp", "dc", "photoshop", "Iptc4xmpCore", "exifEX", "aux", "xmpRights", "xmpMM"].contains(prefix) { return true }
-            }
+        return false
+    }
+
+    /// Any XMP tag beyond orientation and pixel geometry (for example a description or creator).
+    private static func identifying(_ metadata: CGImageMetadata) -> Bool {
+        guard let tags = CGImageMetadataCopyTags(metadata) as? [CGImageMetadataTag] else { return false }
+        for tag in tags {
+            let name = CGImageMetadataTagCopyName(tag) as String? ?? ""
+            let prefix = CGImageMetadataTagCopyPrefix(tag) as String? ?? ""
+            if prefix == "tiff" && name == "Orientation" { continue }
+            if prefix == "exif" && ["PixelXDimension", "PixelYDimension", "ColorSpace"].contains(name) { continue }
+            if prefix == "tiff" && ["XResolution", "YResolution", "ResolutionUnit"].contains(name) { continue }
+            if ["xmp", "dc", "photoshop", "Iptc4xmpCore", "exifEX", "aux", "xmpRights", "xmpMM"].contains(prefix) { return true }
         }
         return false
     }

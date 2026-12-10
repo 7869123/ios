@@ -319,10 +319,31 @@ struct SharedFile: Identifiable {
     var id: String { urls.map(\.path).joined(separator: "|") }
 }
 
-/// Writes tool output to a fresh temporary file so it can be shared.
-func temporaryExport(_ data: Data, ext: String) -> URL? {
+/// Writes tool output to a fresh temporary file so it can be shared. A failed write throws `.storageFull` when the
+/// device is out of space and `.storageUnavailable` otherwise, so the page can say why nothing was shared.
+func temporaryExport(_ data: Data, ext: String) throws(MediaError) -> URL {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AIUtilityExports", isDirectory: true)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let url = directory.appendingPathComponent("AIUtility-\(UUID().uuidString.prefix(8)).\(ext)")
-    do { try data.write(to: url, options: .atomic); return url } catch { return nil }
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        return url
+    } catch {
+        try? FileManager.default.removeItem(at: url)
+        throw isOutOfSpace(error) ? .storageFull : .storageUnavailable
+    }
+}
+
+/// Foundation reports a full disk as a Cocoa write error, or as POSIX ENOSPC / EDQUOT underneath one.
+func isOutOfSpace(_ error: any Error) -> Bool {
+    let error = error as NSError
+    if error.domain == NSCocoaErrorDomain, error.code == NSFileWriteOutOfSpaceError { return true }
+    if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOSPC) || error.code == Int(EDQUOT) { return true }
+    if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError { return isOutOfSpace(underlying) }
+    return false
+}
+
+/// Page text for a result or share file that could not be written.
+func exportFailureMessage(_ error: MediaError) -> String {
+    error == .storageFull ? "无法写入结果文件：存储空间不足，请清理空间后再试。" : "无法写入结果文件：本机临时文件夹暂时无法写入，请稍后再试。"
 }

@@ -599,3 +599,7 @@ SauceNAO Key 只通过单独的 Keychain-backed 凭据边界按需取入内存�
 **已执行一次获授权的 Apple 验证，失败后修复的 Linux 45 项通过；不注册生产 Mock、不进入 P1b/P2–P4。macOS 重验须先问用户。**
 
 - 2026-12-06：在逐文件保存之前保存的多文件任务（清单里没有 parts）：启动时若任务处于失败 / 已取消 / 已中断，或重试这类任务（含已完成但丢了文件的）时，它仍拥有且仍在的文件记入清单的可选字段 `legacyFiles`，并出现在 `DownloadParts.files` 里，界面仍可「导出已完成」；任务完成或删除文件时清空。重试本身仍会全部重新下载（与旧行为相同）。
+
+## 13. 搜图结果完整性与本地处理（2026-12-10，Astra 复核 Media P2-14～P2-18、P3-10～P3-15、App P3-04/05）
+
+尚未编译。搜图接口 `ReverseImageSearchProvider.search(image:)` 现在返回 `ReverseSearchResult`（`matches` + `isComplete`）。服务返回成功状态却缺少结果字段时视为格式变化（`.parsingChanged`），不再当作「没有匹配」；部分索引或来源失败时保留已有结果并标记 `isComplete == false`；搜图 Bot 酱所有来源都失败且没有结果时返回 `.network`；`partial`、`api_results` 两个提示字段宽松读取，形状不同也不会让整个响应失败。SauceNAO 只接受 0–100 之间的有限相似度，结果一律先排序再截取。搜图 Bot 酱合并同一结果全部 `path_segments` 的链接（去重，最多 8 条）。搜图响应边接收边计数，超过 1 MiB（SauceNAO）或 4 MiB（搜图 Bot 酱）立即取消。`FingerprintResult` 新增 `metadata: MetadataCheck`（`removed` / `noneFound` / `stillPresent` / `unverified`），只描述新文件经完整检查后的结论；`metadataRemoved` 保留为兼容属性（等价于 `metadata == .removed`）。元数据检查覆盖文件级属性和每一帧，完整走查 PNG 和 JPEG（含全部扫描段）；无法完整检查（例如 EOI 之后还有数据）时报告 `unverified`。无损去除后仍检出元数据或帧数改变，返回 `.unsupportedFormat`。Ugoira 转 GIF 保持原始总时长（误差 5 ms 以内）：时间线偏差不超过 30 ms 时保留全部帧，否则合并不足 2 cs 的连续帧；总长不足 2 cs 时返回 `.unsupportedFormat`。Ugoira ZIP 完整校验中央目录、EOCD 和本地头的一致性。`makeGIF` 和 `UgoiraAssembler` 在写盘前最后检查一次取消。GIF 参数校验先限定帧数，再生成并复用帧计划。拼接逐张累计输入大小并提前停止，按画布实际尺寸解码；Ugoira 按 GIF 预算尺寸解码，ZIP 以内存映射读取；解码、画布和编码器同时占用的整体内存估算没有做，实际峰值需要真机验证。App：处理期间锁定参数，参数改动后旧结果标为过期；`temporaryExport` 改为 `throws(MediaError)`，写入失败在界面说明原因。

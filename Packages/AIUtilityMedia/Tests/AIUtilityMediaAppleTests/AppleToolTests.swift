@@ -254,7 +254,7 @@ struct FingerprintTests {
         let result = try await rewriteFingerprint(input, options: FingerprintOptions(method: .stripMetadata))
         #expect(input == original)
         #expect(result.typeIdentifier == "public.jpeg")
-        #expect(result.metadataRemoved && result.bytesChanged)
+        #expect(result.metadataRemoved && result.bytesChanged && result.metadata == .removed)
         let output = try #require(CGImageSourceCreateWithData(result.data as CFData, nil))
         #expect(!MetadataInspector.hasRemovableMetadata(output))
         let properties = try #require(CGImageSourceCopyPropertiesAtIndex(output, 0, nil) as? [CFString: Any])
@@ -267,6 +267,34 @@ struct FingerprintTests {
         let clean = try encoded(solidImage(width: 4, height: 4, color: green), type: "public.png")
         let result = try await rewriteFingerprint(clean, options: FingerprintOptions(method: .stripMetadata))
         #expect(!result.metadataRemoved)
+        #expect(result.metadata == .noneFound)
+    }
+
+    @Test func everyFrameIsInspectedNotOnlyTheFirst() throws {
+        // Two-page TIFF: the first page is clean, only the second carries a camera make.
+        let output = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(output as CFMutableData, "public.tiff" as CFString, 2, nil))
+        CGImageDestinationAddImage(destination, try solidImage(width: 4, height: 4, color: red), nil)
+        CGImageDestinationAddImage(destination, try solidImage(width: 4, height: 4, color: blue),
+                                   [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "ExampleCam"]] as CFDictionary)
+        #expect(CGImageDestinationFinalize(destination))
+        let source = try #require(CGImageSourceCreateWithData(output as CFData, nil))
+        #expect(CGImageSourceGetCount(source) == 2)
+        let second = try #require(CGImageSourceCopyPropertiesAtIndex(source, 1, nil) as? [String: Any])
+        try #require((second["{TIFF}"] as? [String: Any])?["Make"] != nil, "fixture: ImageIO kept the second page's make")
+        #expect(MetadataInspector.inspect(source) == .found)
+        #expect(MetadataInspector.hasRemovableMetadata(source))
+    }
+
+    @Test func imagesAreDecodedAtTheSizeTheyAreDrawn() throws {
+        // 100 x 40 stored, tagged "rotate 90° clockwise": displayed 40 x 100, decoded straight to at most 50 px.
+        let data = try encoded(solidImage(width: 100, height: 40, color: red), type: "public.jpeg",
+                               properties: [kCGImagePropertyOrientation: 6])
+        let source = try ImageIOSupport.open(data, limits: MediaProcessingLimits())
+        let small = try ImageIOSupport.orientedImage(source, fitting: 50)
+        #expect(small.height <= 50 && small.height > small.width)
+        let full = try ImageIOSupport.orientedImage(source, fitting: 1_000)
+        #expect(full.width == 40 && full.height == 100)
     }
 
     @Test func reencodeChangesBytesKeepsSizeAndDropsMetadata() async throws {
@@ -370,6 +398,22 @@ struct GIFTests {
             try await makeGIF(fromVideo: directory.appendingPathComponent("missing.mov"), outputDirectory: directory,
                               options: GIFOptions(duration: 1))
         }
+    }
+
+    @Test func cancellingAtTheCommitPointLeavesNoFiles() async throws {
+        let directory = try temporaryDirectory(); defer { try? FileManager.default.removeItem(at: directory) }
+        let video = directory.appendingPathComponent("input.mov")
+        try await makeVideo(at: video)
+        let output = directory.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        // Cancelled after encoding and the read-back checks, just before the write.
+        let task = Task { () async throws -> GIFResult in
+            try await makeGIF(fromVideo: video, outputDirectory: output, options: GIFOptions(duration: 0.5, fps: 10, maxWidth: 32),
+                              beforeCommit: { withUnsafeCurrentTask { $0?.cancel() } })
+        }
+        await expectMediaError(.cancelled) { try await task.value }
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: output.path)
+        #expect(leftovers.isEmpty, "\(leftovers)")
     }
 
     @Test func cancelledConversionLeavesNoFiles() async throws {

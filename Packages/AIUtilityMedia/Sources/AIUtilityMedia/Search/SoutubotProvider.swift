@@ -26,7 +26,7 @@ public struct SoutubotProvider: ReverseImageSearchProvider {
         self.perLibrary = min(50, max(1, perLibrary)); self.maxResults = min(50, max(1, maxResults))
     }
 
-    public func search(image: Data) async throws(MediaError) -> [ReverseSearchMatch] {
+    public func search(image: Data) async throws(MediaError) -> ReverseSearchResult {
         guard !image.isEmpty else { throw .invalidInput }
         guard image.count <= SauceNAOProvider.maxUploadBytes else { throw .resourceLimitExceeded }
         guard let format = SauceNAOProvider.imageFormat(image) else { throw .unsupportedFormat }
@@ -37,7 +37,7 @@ public struct SoutubotProvider: ReverseImageSearchProvider {
         catch let error as MediaError { throw error }
         catch { throw MediaError.safe(error) }
         guard !Task.isCancelled else { throw .cancelled }
-        return try parse(status: reply.status, data: reply.body)
+        return try parseReply(status: reply.status, data: reply.body)
     }
 
     /// The exact request the web page sends (also used by the live diagnostics).
@@ -55,7 +55,16 @@ public struct SoutubotProvider: ReverseImageSearchProvider {
         return (request, form.body)
     }
 
+    /// Matches only, for diagnostics; the app uses `parseReply`, which also reports partial answers.
     func parse(status: Int, data: Data) throws(MediaError) -> [ReverseSearchMatch] {
+        try parseReply(status: status, data: data).matches
+    }
+
+    /// `status` "ok" with a `results` list is a complete answer (an empty list really means no matches). "partial",
+    /// `partial: true` or a failed entry in `api_results` keeps the matches but marks the answer incomplete; when
+    /// every listed source failed and nothing came back it is a service error, not "no matches". A missing
+    /// `results` list or an unknown status is a changed format.
+    func parseReply(status: Int, data: Data) throws(MediaError) -> ReverseSearchResult {
         switch status {
         case 200: break
         case 400, 415, 422: throw .unsupportedFormat
@@ -70,33 +79,65 @@ public struct SoutubotProvider: ReverseImageSearchProvider {
         guard response.status == "ok" || response.status == "partial" else {
             throw response.results == nil ? .parsingChanged : .network
         }
+        guard let results = response.results else { throw .parsingChanged }
+        let sources = response.api_results ?? []
+        let failedSources = sources.filter { !Self.answered($0.status) }.count
+        let complete = response.status == "ok" && response.partial != true && failedSources == 0
+        if results.isEmpty, !sources.isEmpty, failedSources == sources.count { throw .network }
         var matches: [ReverseSearchMatch] = []
-        for hit in response.results ?? [] {
-            guard let segment = hit.path_segments?.first else { continue }
-            let metadata = segment.metadata
-            var linkTexts: [String?] = [segment.source_url, segment.page_url, segment.chapter_url, metadata?.post?.post_url]
-            linkTexts += (metadata?.mirrors ?? []).map { $0.post_url }
-            var links: [URL] = []
-            for text in linkTexts.compactMap({ $0 }) {
-                guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
-                      url.host != nil, !links.contains(url) else { continue }
-                links.append(url)
-                if links.count == 5 { break }
-            }
-            let creators = (metadata?.creators ?? []).compactMap { $0.name }
-            let artists = (metadata?.tags?.artists ?? []).compactMap { $0.text }
-            let author = (creators.isEmpty ? artists : creators).prefix(4).joined(separator: ", ")
-            let thumbnail = segment.thumbnail_url.flatMap(URL.init(string:)).flatMap { $0.scheme?.lowercased() == "https" ? $0 : nil }
-            let index = SauceNAOProvider.clean(metadata?.source?.name) ?? SauceNAOProvider.clean(segment.source_key) ?? "搜图 Bot 酱"
-            matches.append(ReverseSearchMatch(service: .soutubot, similarity: hit.score.flatMap { $0.isFinite ? $0 : nil },
-                                              indexName: index,
-                                              title: SauceNAOProvider.clean(metadata?.title?.primary),
-                                              author: SauceNAOProvider.clean(author),
-                                              links: links, thumbnail: thumbnail))
+        for hit in results {
+            guard let match = Self.match(hit) else { continue }
+            matches.append(match)
             if matches.count == 200 { break } // Bound the work; the response order is not guaranteed best-first.
         }
         // Sort before cutting to maxResults, so a high score late in the response is not dropped.
-        return Array(matches.sorted { ($0.similarity ?? 0) > ($1.similarity ?? 0) }.prefix(maxResults))
+        return ReverseSearchResult(matches: Array(matches.sorted { ($0.similarity ?? 0) > ($1.similarity ?? 0) }.prefix(maxResults)),
+                                   isComplete: complete)
+    }
+
+    /// Source statuses that mean the source answered (with or without matches).
+    private static func answered(_ status: String?) -> Bool {
+        guard let status = status?.lowercased() else { return true }
+        return ["ok", "success", "empty", "no_result", "no_results"].contains(status)
+    }
+
+    /// One hit can list several path segments (for example a work and the gallery or chapter it belongs to). All of
+    /// them are used: links are merged in segment order without duplicates; title, author, source name and thumbnail
+    /// come from the first segment that has them.
+    private static func match(_ hit: SoutubotResponse.Hit) -> ReverseSearchMatch? {
+        let segments = Array((hit.path_segments ?? []).prefix(8))
+        guard !segments.isEmpty else { return nil }
+        var linkTexts: [String?] = []
+        for segment in segments {
+            linkTexts += [segment.source_url, segment.page_url, segment.chapter_url, segment.metadata?.post?.post_url]
+            linkTexts += (segment.metadata?.mirrors ?? []).map { $0.post_url }
+        }
+        var links: [URL] = []
+        for text in linkTexts.compactMap({ $0 }) {
+            guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+                  url.host != nil, !links.contains(url) else { continue }
+            links.append(url)
+            if links.count == 8 { break }
+        }
+        func first<T>(_ value: (SoutubotResponse.Hit.Segment) -> T?) -> T? {
+            for segment in segments { if let found = value(segment) { return found } }
+            return nil
+        }
+        let author: String? = first { segment in
+            let creators = (segment.metadata?.creators ?? []).compactMap { $0.name }
+            let artists = (segment.metadata?.tags?.artists ?? []).compactMap { $0.text }
+            return SauceNAOProvider.clean((creators.isEmpty ? artists : creators).prefix(4).joined(separator: ", "))
+        }
+        let thumbnail: URL? = first { segment in
+            guard let url = segment.thumbnail_url.flatMap(URL.init(string:)), url.scheme?.lowercased() == "https" else { return nil }
+            return url
+        }
+        let sourceName: String? = first { segment in SauceNAOProvider.clean(segment.metadata?.source?.name) }
+        let sourceKey: String? = first { segment in SauceNAOProvider.clean(segment.source_key) }
+        let title: String? = first { segment in SauceNAOProvider.clean(segment.metadata?.title?.primary) }
+        return ReverseSearchMatch(service: .soutubot, similarity: hit.score.flatMap { $0.isFinite ? $0 : nil },
+                                  indexName: sourceName ?? sourceKey ?? "搜图 Bot 酱",
+                                  title: title, author: author, links: links, thumbnail: thumbnail)
     }
 }
 
@@ -130,8 +171,28 @@ private struct SoutubotResponse: Decodable {
         let score: Double?
         let path_segments: [Segment]?
     }
+    struct APIResult: Decodable {
+        let status: String?
+        private enum CodingKeys: String, CodingKey { case status }
+        init(from decoder: any Decoder) throws {
+            status = try? decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .status)
+        }
+    }
     let status: String?
+    let partial: Bool?
+    let api_results: [APIResult]?
     let results: [Hit]?
+
+    private enum CodingKeys: String, CodingKey { case status, partial, api_results, results }
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        status = try container.decodeIfPresent(String.self, forKey: .status)
+        results = try container.decodeIfPresent([Hit].self, forKey: .results)
+        // The completeness hints are read leniently: an unexpected shape there means nothing is known about partial
+        // failures, not that the whole answer (and its matches) is unreadable.
+        partial = try? container.decodeIfPresent(Bool.self, forKey: .partial)
+        api_results = try? container.decodeIfPresent([APIResult].self, forKey: .api_results)
+    }
 }
 
 /// multipart/form-data body with text fields and one file.

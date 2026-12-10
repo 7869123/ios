@@ -43,7 +43,9 @@ private let botSample = """
 struct SoutubotTests {
     @Test func searchesWithoutAnyCredentialAndMapsResultsBestFirst() async throws {
         let transport = CapturingTransport(reply: botSample)
-        let matches = try await SoutubotProvider(transport: transport).search(image: png)
+        let result = try await SoutubotProvider(transport: transport).search(image: png)
+        let matches = result.matches
+        #expect(result.isComplete)
         #expect(await transport.count() == 1)
         #expect(matches.map(\.similarity) == [49.25, 42.5])   // the hit without a path segment is skipped
         #expect(matches.allSatisfy { $0.service == .soutubot })
@@ -91,5 +93,61 @@ struct SoutubotTests {
         #expect(throws: MediaError.parsingChanged) { try provider.parse(status: 200, data: Data(#"{"status":"error"}"#.utf8)) }
         let empty = try provider.parse(status: 200, data: Data(#"{"status":"ok","results":[]}"#.utf8))
         #expect(empty.isEmpty)
+        #expect(try provider.parseReply(status: 200, data: Data(#"{"status":"ok","results":[]}"#.utf8)).isComplete)
+    }
+
+    @Test func missingResultsPartialAnswersAndFailedSourcesAreTold() throws {
+        let provider = SoutubotProvider(transport: CapturingTransport(reply: "{}"))
+        // "ok" without a results list is a changed format, never "no matches".
+        #expect(throws: MediaError.parsingChanged) { try provider.parseReply(status: 200, data: Data(#"{"status":"ok"}"#.utf8)) }
+        #expect(throws: MediaError.parsingChanged) { try provider.parseReply(status: 200, data: Data(#"{"status":"partial"}"#.utf8)) }
+        // Every source failed and nothing came back: a service error.
+        #expect(throws: MediaError.network) {
+            try provider.parseReply(status: 200, data: Data(#"{"status":"partial","api_results":[{"status":"error"}],"results":[]}"#.utf8))
+        }
+        let hit = #"{"score":30.0,"path_segments":[{"source_key":"booru-sample","source_url":"https://booru.example.org/posts/7"}]}"#
+        // A partial answer keeps its matches and is marked incomplete, however the service says so.
+        for reply in [#"{"status":"partial","results":[\#(hit)]}"#,
+                      #"{"status":"ok","partial":true,"results":[\#(hit)]}"#,
+                      #"{"status":"ok","api_results":[{"status":"ok"},{"status":"timeout"}],"results":[\#(hit)]}"#] {
+            let result = try provider.parseReply(status: 200, data: Data(reply.utf8))
+            #expect(!result.isComplete, "\(reply)")
+            #expect(result.matches.map(\.similarity) == [30.0])
+        }
+        let emptyPartial = try provider.parseReply(status: 200, data: Data(
+            #"{"status":"partial","api_results":[{"status":"ok"},{"status":"error"}],"results":[]}"#.utf8))
+        #expect(emptyPartial.matches.isEmpty && !emptyPartial.isComplete)
+    }
+
+    @Test func unexpectedCompletenessHintsDoNotLoseTheMatches() throws {
+        let provider = SoutubotProvider(transport: CapturingTransport(reply: "{}"))
+        let hit = #"{"score":30.0,"path_segments":[{"source_key":"booru-sample","source_url":"https://booru.example.org/posts/7"}]}"#
+        // Hints in another shape than expected are ignored; the matches are still read.
+        for reply in [#"{"status":"ok","partial":"no","results":[\#(hit)]}"#,
+                      #"{"status":"ok","api_results":{"booru":"ok"},"results":[\#(hit)]}"#,
+                      #"{"status":"ok","api_results":[{"status":200},"ok"],"results":[\#(hit)]}"#] {
+            let result = try provider.parseReply(status: 200, data: Data(reply.utf8))
+            #expect(result.isComplete, "\(reply)")
+            #expect(result.matches.map(\.similarity) == [30.0], "\(reply)")
+        }
+    }
+
+    @Test func everyPathSegmentContributesLinks() throws {
+        let reply = """
+        {"status":"ok","results":[{"score":40.0,"path_segments":[
+          {"source_key":"comic-sample","source_url":"https://comic.example.org/album/3/",
+           "metadata":{"source":{"name":"Sample Comics"}}},
+          {"source_key":"comic-sample","chapter_url":"https://comic.example.org/photo/3",
+           "thumbnail_url":"https://img.example.org/thumb3.webp",
+           "metadata":{"title":{"primary":"Later Segment Title"},"creators":[{"name":"Author C"}],
+             "mirrors":[{"post_url":"https://mirror.example.org/post/3"}]}}]}]}
+        """
+        let matches = try SoutubotProvider(transport: CapturingTransport(reply: "{}")).parseReply(status: 200, data: Data(reply.utf8)).matches
+        #expect(matches.count == 1)
+        #expect(matches[0].links.map(\.absoluteString) == ["https://comic.example.org/album/3/", "https://comic.example.org/photo/3",
+                                                            "https://mirror.example.org/post/3"])
+        #expect(matches[0].indexName == "Sample Comics")
+        #expect(matches[0].title == "Later Segment Title" && matches[0].author == "Author C")
+        #expect(matches[0].thumbnail?.absoluteString == "https://img.example.org/thumb3.webp")
     }
 }

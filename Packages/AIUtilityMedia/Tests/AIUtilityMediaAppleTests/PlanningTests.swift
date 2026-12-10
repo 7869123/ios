@@ -117,6 +117,37 @@ struct StitchGeometryTests {
     }
 }
 
+struct BoundedGIFPlanTests {
+    @Test func frameCountIsBoundedBeforeThePlanIsListed() throws {
+        var limits = MediaProcessingLimits(); limits.maxGIFDuration = .greatestFiniteMagnitude; limits.maxGIFFrames = 100
+        // 10^12 s at 50 fps would list 5 * 10^13 offsets if they were counted one by one.
+        #expect(throws: MediaError.resourceLimitExceeded) {
+            try ProcessingValidation.check(GIFOptions(duration: 1e12, fps: 50, limits: limits))
+        }
+        // The check hands back the plan it built, the same one the timeline gives.
+        let plan = try ProcessingValidation.check(GIFOptions(duration: 2, fps: 50, limits: limits))
+        #expect(plan == GIFTimeline.plan(duration: 2, fps: 50) && plan.count == 100)
+        // A too-short trailing frame still merges into the previous one before the cap is applied.
+        #expect(GIFTimeline.plan(duration: 1.004, fps: 10, maxFrames: 10)?.count == 10)
+        #expect(GIFTimeline.plan(duration: 1.0, fps: 10, maxFrames: 9) == nil)
+    }
+}
+
+struct MetadataVerdictTests {
+    @Test func onlyACompleteCleanCheckOfTheOutputIsReportedAsClean() {
+        #expect(MetadataFinding.verdict(input: .found, output: .notFound) == .removed)
+        #expect(MetadataFinding.verdict(input: .notFound, output: .notFound) == .noneFound)
+        // Nothing is claimed about an input that could not be checked completely; the output was.
+        #expect(MetadataFinding.verdict(input: .unknown, output: .notFound) == .noneFound)
+        #expect(MetadataFinding.verdict(input: .found, output: .unknown) == .unverified)
+        #expect(MetadataFinding.verdict(input: .notFound, output: .unknown) == .unverified)
+        #expect(MetadataFinding.verdict(input: .notFound, output: .found) == .stillPresent)
+        #expect(MetadataFinding.combine([.notFound, .unknown]) == .unknown)
+        #expect(MetadataFinding.combine([.unknown, .found]) == .found)
+        #expect(MetadataFinding.combine([.notFound, .notFound]) == .notFound)
+    }
+}
+
 #if !canImport(ImageIO)
 struct UnsupportedPlatformTests {
     @Test func toolsFailHonestlyWithoutImageIO() async {

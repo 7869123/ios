@@ -38,8 +38,10 @@ struct ReverseSearchTests {
     @Test func uploadsOnceAndReturnsMatchesAboveThresholdBestFirst() async throws {
         let transport = RecordingTransport(reply: sample)
         let provider = SauceNAOProvider(credentials: FixedKey(key: "sampleKey123"), transport: transport)
-        let matches = try await provider.search(image: png)
+        let result = try await provider.search(image: png)
+        let matches = result.matches
         #expect(await transport.count() == 1)
+        #expect(result.isComplete)
         #expect(matches.map(\.similarity) == [93.45, 61.2])
         #expect(matches[0].title == "Sample artwork" && matches[0].author == "Sample Artist")
         #expect(matches[0].links == [URL(string: "https://www.pixiv.net/artworks/100000001")!]) // non-http links dropped
@@ -87,6 +89,57 @@ struct ReverseSearchTests {
         #expect(try provider.parse(status: 200, data: Data(#"{"header":{"status":0},"results":[]}"#.utf8)).isEmpty)
     }
 
+    @Test func missingResultsOrFailedIndexesAreNotReportedAsNoMatches() throws {
+        let provider = SauceNAOProvider(credentials: FixedKey(key: "k"), transport: RecordingTransport(reply: "{}"))
+        // A successful header whose results list is missing is a changed format, not an empty search.
+        #expect(throws: MediaError.parsingChanged) {
+            try provider.parseReply(status: 200, data: Data(#"{"header":{"status":0,"results_returned":2}}"#.utf8))
+        }
+        #expect(throws: MediaError.parsingChanged) { try provider.parseReply(status: 200, data: Data(#"{"header":{"status":0}}"#.utf8)) }
+        let none = try provider.parseReply(status: 200, data: Data(#"{"header":{"status":0,"results_returned":0}}"#.utf8))
+        #expect(none.matches.isEmpty && none.isComplete)
+        // One searched index failed: the matches that came back are kept, and the answer is marked incomplete.
+        let partial = try provider.parseReply(status: 200, data: Data("""
+        {"header":{"status":0,"results_returned":1,"index":{"0":{"status":0},"5":{"status":-1}}},"results":[
+         {"header":{"similarity":"88.0","index_name":"Index #5"},"data":{"ext_urls":["https://board.example.org/post/9"]}}]}
+        """.utf8))
+        #expect(!partial.isComplete)
+        #expect(partial.matches.map(\.similarity) == [88.0])
+        let healthy = try provider.parseReply(status: 200, data: Data(#"{"header":{"status":0,"index":{"0":{"status":0}}},"results":[]}"#.utf8))
+        #expect(healthy.isComplete && healthy.matches.isEmpty)
+    }
+
+    @Test func invalidScoresAreDroppedAndTheBestAreKeptWhereverTheyAppear() throws {
+        let provider = SauceNAOProvider(credentials: FixedKey(key: "k"), transport: RecordingTransport(reply: "{}"), maxResults: 2)
+        let reply = """
+        {"header":{"status":0,"results_returned":6},"results":[
+         {"header":{"similarity":"60.0"},"data":{}},
+         {"header":{"similarity":"55.0"},"data":{}},
+         {"header":{},"data":{}},
+         {"header":{"similarity":"nan"},"data":{}},
+         {"header":{"similarity":"150"},"data":{}},
+         {"header":{"similarity":"97.5"},"data":{}}]}
+        """
+        // Missing, non-finite and out-of-range scores never pass the threshold; the best score comes last in the
+        // response and must survive the cut to maxResults.
+        #expect(try provider.parseReply(status: 200, data: Data(reply.utf8)).matches.map(\.similarity) == [97.5, 60.0])
+    }
+
+    @Test func responseBodyStopsAtTheCapWhileReceiving() async throws {
+        let counter = CountingBytes.Counter()
+        await expectError(.resourceLimitExceeded) {
+            _ = try await BoundedBody.collect(CountingBytes(total: 10_000, counter: counter), declaredLength: -1, limit: 100)
+        }
+        #expect(counter.produced == 101) // Stopped at the first byte past the cap, not at the end of the body.
+        let declared = CountingBytes.Counter()
+        await expectError(.resourceLimitExceeded) {
+            _ = try await BoundedBody.collect(CountingBytes(total: 10, counter: declared), declaredLength: 5_000, limit: 100)
+        }
+        #expect(declared.produced == 0) // A declared length over the cap fails before reading.
+        let body = try await BoundedBody.collect(CountingBytes(total: 100, counter: .init()), declaredLength: 100, limit: 100)
+        #expect(body.count == 100)
+    }
+
     @Test func formatSniffing() {
         #expect(SauceNAOProvider.imageFormat(png)?.ext == "png")
         #expect(SauceNAOProvider.imageFormat(Data([0xff, 0xd8, 0xff, 0xe0]))?.mime == "image/jpeg")
@@ -94,4 +147,22 @@ struct ReverseSearchTests {
         #expect(SauceNAOProvider.imageFormat(Data("RIFF\0\0\0\0WEBPVP8 ".utf8))?.ext == "webp")
         #expect(SauceNAOProvider.imageFormat(Data([1, 2, 3])) == nil)
     }
+}
+
+/// Bytes produced one at a time, counting how many were asked for.
+private struct CountingBytes: AsyncSequence {
+    typealias Element = UInt8
+    final class Counter: @unchecked Sendable { var produced = 0 }
+    let total: Int
+    let counter: Counter
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let total: Int
+        let counter: Counter
+        mutating func next() async -> UInt8? {
+            guard counter.produced < total else { return nil }
+            counter.produced += 1
+            return 7
+        }
+    }
+    func makeAsyncIterator() -> AsyncIterator { AsyncIterator(total: total, counter: counter) }
 }

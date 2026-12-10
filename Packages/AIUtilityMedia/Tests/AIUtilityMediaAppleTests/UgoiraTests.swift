@@ -60,6 +60,42 @@ struct UgoiraTimingTests {
     @Test func tooFastFramesGetTheGIFMinimum() {
         #expect(UgoiraTiming.centiseconds([10, 10, 10, 10]).allSatisfy { $0 >= 2 })
     }
+
+    @Test func shortFramesNeverStretchTheAnimation() throws {
+        // Short frames at the end, long runs of short frames, a short frame before a long one, all frames short.
+        let cases: [[Int]] = [[100, 10, 10, 10, 10], Array(repeating: 10, count: 50) + [1000], [10, 1000, 10, 10],
+                              Array(repeating: 15, count: 7), [10, 10, 10, 10]]
+        for delays in cases {
+            let plan = try #require(UgoiraTiming.plan(delays))
+            let trueTotal: Int = delays.reduce(0, +)
+            let gifTotal: Int = plan.delays.reduce(0, +) * 10
+            #expect(abs(gifTotal - trueTotal) <= 5, "\(delays)")
+            #expect(plan.delays.allSatisfy { $0 >= 2 }, "\(delays)")
+            #expect(plan.frames.count == plan.delays.count && plan.frames == plan.frames.sorted(), "\(delays)")
+            // Every GIF frame ends close to a true frame boundary of the original timeline.
+            var trueEnds: [Int] = [], sum = 0
+            for delay in delays { sum += delay; trueEnds.append(sum) }
+            var gifEnd = 0
+            for delay in plan.delays {
+                gifEnd += delay * 10
+                let nearest = trueEnds.map { abs($0 - gifEnd) }.min() ?? .max
+                #expect(nearest <= UgoiraTiming.maxKeptDriftMilliseconds, "\(delays)")
+            }
+        }
+        // Merged groups show their longest frame: the 1 s frame is kept, not the 10 ms one before it.
+        #expect(try #require(UgoiraTiming.plan([10, 1000, 10, 10])) == UgoiraTiming.Plan(frames: [1, 2], delays: [101, 2]))
+        #expect(try #require(UgoiraTiming.plan([100, 10, 10, 10, 10])) == UgoiraTiming.Plan(frames: [0, 1, 3], delays: [10, 2, 2]))
+    }
+
+    @Test func aSingleShortFrameIsKeptWhenTheDriftStaysSmall() throws {
+        let plan = try #require(UgoiraTiming.plan([100, 10, 100, 100]))
+        #expect(plan == UgoiraTiming.Plan(frames: [0, 1, 2, 3], delays: [10, 2, 9, 10]))
+    }
+
+    @Test func anAnimationShorterThanOneGIFFrameHasNoPlan() {
+        #expect(UgoiraTiming.plan([10]) == nil)
+        #expect(UgoiraTiming.plan([]) == nil)
+    }
 }
 
 struct ZipArchiveTests {
@@ -74,6 +110,27 @@ struct ZipArchiveTests {
         #expect(try archive.extract("000001.jpg", maxBytes: 10) == Data([4, 5]))
         #expect(throws: MediaError.parsingChanged) { try archive.extract("missing.jpg", maxBytes: 10) }
         #expect(throws: MediaError.resourceLimitExceeded) { try archive.extract("000000.jpg", maxBytes: 2) }
+    }
+
+    @Test func inconsistentDirectoryMetadataIsRejected() throws {
+        let file: [(name: String, bytes: [UInt8])] = [("a.jpg", [9, 9, 9, 9])]
+        let good = [UInt8](makeZip(file))
+        _ = try ZipArchive(Data(good))
+        func changed(_ edit: (inout [UInt8]) -> Void) -> Data { var bytes = good; edit(&bytes); return Data(bytes) }
+        // Layout: local header at 0 (30 + 5-byte name + 4 data bytes), directory entry at 39 (46 + 5), end record at 90.
+        let damaged: [(String, Data)] = [
+            ("entries on this disk differ from the total", changed { $0[98] = 2 }),
+            ("directory size does not reach the end record", changed { $0[102] = 50 }),
+            ("bytes after the end record", Data(good + [0, 0, 0])),
+            ("local method differs from the directory", changed { $0[8] = 8 }),
+            ("local name differs from the directory", changed { $0[30] = UInt8(ascii: "b") }),
+            ("local CRC differs from the directory", changed { $0[14] ^= 0xff }),
+            ("local size differs from the directory", changed { $0[22] = 5 }),
+        ]
+        for (reason, data) in damaged {
+            #expect(throws: MediaError.integrityMismatch, "\(reason)") { try ZipArchive(data) }
+        }
+        #expect(throws: MediaError.unsupportedFormat) { try ZipArchive(changed { $0[47] = 1 }) } // encrypted entry
     }
 
     @Test func damagedOrForeignDataIsRejected() throws {
@@ -143,6 +200,33 @@ struct UgoiraAssemblerTests {
         let first = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
         let last = try #require(CGImageSourceCreateImageAtIndex(source, 2, nil))
         #expect(first.width == 8 && last.height == 6)
+    }
+
+    @Test func shortFramesKeepTheOriginalTotalInTheGIF() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ugoira-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entries: [(name: String, bytes: [UInt8])] = try (0..<5).map { ("00000\($0).png", try framePNG(CGFloat($0) / 4, 0, 0)) }
+        let frames: [(String, Int)] = [("000000.png", 100), ("000001.png", 10), ("000002.png", 10), ("000003.png", 10), ("000004.png", 10)]
+        let result = try await UgoiraAssembler().assemble(try job(makeZip(entries), frames: frames, in: directory))
+        let summary = try #require(GIFInspector.inspect(result.file))
+        #expect(summary.delaysCentiseconds == [10, 2, 2] && summary.totalCentiseconds == 14)
+    }
+
+    @Test func cancellingAtTheCommitPointLeavesNoFile() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ugoira-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let entries: [(name: String, bytes: [UInt8])] = [("000000.png", try framePNG(1, 0, 0)), ("000001.png", try framePNG(0, 1, 0))]
+        let request = try job(makeZip(entries), frames: [("000000.png", 100), ("000001.png", 100)], in: directory)
+        // Cancelled after encoding and every check, just before the write.
+        let task = Task { () async throws -> AssemblyResult in
+            try await UgoiraAssembler().assemble(request, beforeCommit: { withUnsafeCurrentTask { $0?.cancel() } })
+        }
+        do { _ = try await task.value; Issue.record("expected cancellation") }
+        catch { #expect(error as? MediaError == .cancelled) }
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".gif") }
+        #expect(files.isEmpty, "\(files)")
     }
 
     @Test func missingFrameOrWrongJobFails() async throws {
