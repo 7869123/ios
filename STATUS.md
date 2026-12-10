@@ -1,8 +1,13 @@
 # AIUtility 开发状态
 
-## 最新（Claude，2026-12-09）：复核 `043294a` 的三条跟进，尚未编译
+## 最新（Claude，2026-12-09）：复核 `043294a` 的三条跟进，CI 已通过
 
-所有者转来对修复分支 `043294a` 的三条跟进意见，已在本分支修改，本机无 Swift 编译器，尚未经 CI 编译：
+所有者转来对修复分支 `043294a` 的三条跟进意见，已在本分支修改（`1e75388`）。CI：
+
+- [Actions 48348898365](https://github.com/7869123/ios/actions/runs/48348898365)（`043294a`，build_apple + build_poc）：全部通过。macOS 测试两次因 GitHub macOS 机器容量不足未领取而取消，重跑后通过；PoC 50 项、iOS 27 SDK 模拟器编译与真机归档通过。
+- [Actions 48438568447](https://github.com/7869123/ios/actions/runs/48438568447)（`1e75388`，build_apple）：全部通过。Linux：Core 142、Media 137、Network 106、PoC 50；macOS：Core 142、AppleServices 20、Media 160、Network 112，iOS 模拟器 / 真机 SDK 编译通过；App 编译、Release 归档、未签名 IPA 通过。PoC 未改，本次未跑 build_poc。
+
+改动：
 
 | 项 | 改动 | 说明见 |
 |---|---|---|
