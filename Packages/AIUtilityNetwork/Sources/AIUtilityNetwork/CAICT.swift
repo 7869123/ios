@@ -842,10 +842,13 @@ public struct CAICTSpeedTest: Sendable {
         }
         let moved = counter.total
         try Task.checkCancellation()
-        if moved <= 0 && direction == .download { throw NetworkToolError.unexpectedResponse }
+        // No download bytes at all means every connection failed, unless the data cap ended the phase first: one
+        // connection may reserve the whole remainder for a read that the phase then stops (cap smaller than a read).
+        let capped = sampled.capped || budget.isExhausted
+        if moved <= 0 && direction == .download && !capped { throw NetworkToolError.unexpectedResponse }
         let summary = Self.summarize(sampled.intervals, warmup: plan.warmupSeconds)
         return Transfer(mbps: moved > 0 ? summary.mean : nil, peak: moved > 0 ? summary.peak : nil, loaded: loaded.all,
-                        samples: summary.samples, capped: sampled.capped || budget.isExhausted, used: budget.used)
+                        samples: summary.samples, capped: capped, used: budget.used)
     }
 
     /// Time-weighted average of the intervals after warm-up (all intervals when the phase ended earlier): their
