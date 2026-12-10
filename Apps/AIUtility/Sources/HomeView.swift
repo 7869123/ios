@@ -155,13 +155,13 @@ import AIUtilityCore
         }
     }
 
-    /// DeepSeek balance fell below the user's threshold: one banner per currency, kept until closed (once per
-    /// low-balance period), and only for the Key saved now.
+    /// DeepSeek balance at or below the user's threshold (`LowBalanceEvent.isLow`, equal counts): one banner per
+    /// currency, kept until closed (once per low-balance period), and only for the Key saved now.
     private var lowBalanceNotice: some View {
         ForEach(app.lowBalanceAlerts, id: \.currency) { event in
             HStack(spacing: 12) {
                 Image(systemName: "creditcard.trianglebadge.exclamationmark").font(.body.weight(.semibold)).foregroundStyle(UtilityTheme.poc)
-                Text("DeepSeek 余额 \(DeepSeekBalanceCard.money(event.total)) \(event.currency.rawValue)，已低于提醒阈值 \(DeepSeekBalanceCard.money(event.threshold))。")
+                Text("DeepSeek 余额 \(DeepSeekBalanceCard.money(event.total)) \(event.currency.rawValue)，已降到提醒阈值 \(DeepSeekBalanceCard.money(event.threshold)) 或以下。")
                     .font(.subheadline).foregroundStyle(UtilityTheme.ink).multilineTextAlignment(.leading)
                 Spacer(minLength: 8)
                 Button("去设置") { open(.settings) }.font(.subheadline.weight(.semibold))

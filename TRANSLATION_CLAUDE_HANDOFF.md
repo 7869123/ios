@@ -239,3 +239,7 @@ bash scripts/ci_app.sh
 - 语言：翻译页、OCR 和设置页共用 `AppModel.languageSelections` 里按功能保存的一份语言（新视图 `SharedLanguagePickers`，旧的 `TranslationLanguagePickers` 已删除）；只有用户修改才写盘，同一功能的多次保存按顺序写、只汇报最新一次；迟到的读取不会覆盖新选择或写到另一个功能；读取失败用默认值并提示，翻译按钮不会一直禁用；保存失败后本次运行继续用所选语言。OCR 不再自己读磁盘。
 - 推理设置卡片：读取和保存的结果只写回发起时的供应商 / 模型，加载和保存期间控件禁用。
 - 测试：`TranslationPageStateTests`。SwiftUI 层（双窗口、Split View 重建）没有自动化测试，需 iPad 多窗口实测。
+
+## 译文来源、用量与存储错误（2026-12-10，Astra 复核 App P3-01/02/06/07/10–15）
+
+尚未编译。译文现在记录来源 `TranslationOutputOrigin`（原文、语言对、供应商、模型、配置版本、是否实际调用模型）；同一段原文换了目标语言、供应商或 Key/模型后，旧译文单独标注，不再当作当前结果。截图载入期间（共享 `LoadedScreenshot.loading` 令牌）不能识别或翻译旧图，较新的选择取代较旧的载入。OpenAI 用量把「响应缺少 usage」（`sessionResponsesWithoutUsage` / `lifetimeResponsesWithoutUsage`）与「未能计入任何模型」（`untrackedResponses`）分开显示，模型没有实际用量时显示「用量未知」。DeepSeek 低余额统一用 `LowBalanceEvent.isLow`（等于阈值也提醒），文案改为「等于或低于」。`TranslationEngine` 在最终版本检查和占位符恢复之后才记录诊断结果。OpenAI / Anthropic 响应中所选类型的文本块有一个缺少文本，整个响应即为 `malformedResponse`。删除 Key 后清空未提交的候选 Key。存储错误按操作区分钥匙串 / 设置文件，只有 `invalidRequest` 才提示参数问题。壁纸切换会报告旧图删除失败并在下次启动重试，壁纸预览使用本窗口的 `\.windowSize`。新增测试 `ReviewP3CoreTests`（5 项）。

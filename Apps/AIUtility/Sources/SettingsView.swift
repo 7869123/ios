@@ -162,6 +162,9 @@ import AIUtilityCore
         let selected = provider
         perform {
             try await app.services.configurations.removeKey(provider: selected)
+            // A Key typed before the deletion is dropped too, so it cannot be saved or used for the catalogue by
+            // mistake afterwards (review P3-14).
+            candidateKey = ""
             hasSavedKey = false; savedModels = [:]; screenshotModel = ""; subtitleModel = ""; catalogue = []
             app.keyRemoved(selected)
             return "已删除 \(selected.title) 的 Key 和模型绑定。"

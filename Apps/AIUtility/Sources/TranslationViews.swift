@@ -30,6 +30,8 @@ import AIUtilityAppleServices
     @State private var useRegion = false
     private var recognizing: Bool { app.isRunning(.recognition) }
     private var translating: Bool { app.isRunning(.translation(.discordScreenshot)) }
+    /// A newly picked photo is still loading (in any window): the image and text on screen are about to be replaced.
+    private var loadingPhoto: Bool { app.screenshot.isLoading }
     /// Edits go through the draft, which tracks manual changes and which image the text belongs to.
     private var draftText: Binding<String> {
         Binding(get: { app.screenshotText.text }, set: { app.screenshotText.edit($0) })
@@ -53,7 +55,8 @@ import AIUtilityAppleServices
                     }
                     HStack {
                         Button(useRegion ? "识别框选区域" : "识别整张图") { recognize() }
-                            .buttonStyle(PrimaryActionStyle()).disabled(recognizing || translating)
+                            .buttonStyle(PrimaryActionStyle()).disabled(recognizing || translating || loadingPhoto)
+                        if loadingPhoto && !recognizing { ProgressView() }
                         if recognizing {
                             ProgressView()
                             if app.isOwned(.recognition, by: pageID) {
@@ -68,23 +71,35 @@ import AIUtilityAppleServices
                 draftNotices
             }
             TranslationPanel(feature: .discordScreenshot, input: draftText,
-                             inputLocked: recognizing || app.screenshotText.pendingRecognition != nil,
+                             inputLocked: recognizing || loadingPhoto || app.screenshotText.pendingRecognition != nil,
                              translationBlocked: app.screenshotText.isFromAnotherImage)
         }
         .task(id: photo) {
             guard let photo, photo != loadedPhoto else { return }
+            // Photos may take a while (iCloud download). Until this load ends, recognition and translation of the image
+            // still shown stay off in every window; a newer pick (here or in another window) takes the token over and
+            // this load's image is then dropped (review P3-02).
+            let token = UUID()
+            app.screenshot.loading = token
+            ocrStatus = "正在载入截图…"
+            defer { if app.screenshot.loading == token { app.screenshot.loading = nil } }
             do {
                 guard let data = try await photo.loadTransferable(type: Data.self), let image = UIImage(data: data) else {
                     throw AIUtilityError.invalidRequest
                 }
                 try Task.checkCancellation()
+                guard app.screenshot.loading == token else { return } // A newer pick replaced this one.
+                app.screenshot.loading = nil
                 imageData = data; preview = image; loadedPhoto = photo
                 // The text on screen now belongs to the previous image until it is re-recognised or confirmed.
                 app.screenshotText.imageChanged()
                 region = CGRect(x: 0.05, y: 0.05, width: 0.9, height: 0.9)
                 ocrStatus = "已载入截图，正在本机识别文字…"
                 recognize()
-            } catch { if !Task.isCancelled { ocrStatus = "截图无法读取。" } }
+            } catch {
+                guard app.screenshot.loading == token else { return }
+                ocrStatus = Task.isCancelled ? "截图载入已取消，当前仍是原来的截图。" : "截图无法读取，当前仍是原来的截图。"
+            }
         }
         .onDisappear { app.cancelOperations(ownedBy: pageID) }
         #if DEBUG
@@ -121,9 +136,9 @@ import AIUtilityAppleServices
                     .font(.footnote).foregroundStyle(UtilityTheme.ink)
                 HStack {
                     Button("重新识别") { recognize() }.buttonStyle(.bordered)
-                        .disabled(recognizing || translating || imageData == nil)
+                        .disabled(recognizing || translating || loadingPhoto || imageData == nil)
                     Button("仍使用这段文字") { app.screenshotText.confirmForCurrentImage() }.buttonStyle(.bordered)
-                        .disabled(recognizing || translating)
+                        .disabled(recognizing || translating || loadingPhoto)
                 }
             }
         }
@@ -149,6 +164,7 @@ import AIUtilityAppleServices
 
     private func recognize() {
         guard let data = imageData else { return }
+        guard !loadingPhoto else { ocrStatus = "正在载入新截图，载入后会自动识别。"; return }
         guard !translating else { ocrStatus = "正在翻译，结束后再点「识别」。"; return }
         guard let ticket = app.beginOperation(.recognition, owner: pageID) else {
             ocrStatus = "另一个窗口正在识别，结束后再点「识别」。"; return
@@ -302,11 +318,12 @@ import AIUtilityAppleServices
     }
 }
 
-/// What the shown translation was made from, and how the latest attempt after it ended. A translation is replaced
-/// only by a successful one: after a failed or cancelled attempt the previous translation stays, labelled.
+/// What the shown translation was made from (text, languages, provider, model and configuration version; see
+/// `TranslationOutputOrigin`), and how the latest attempt after it ended. A translation is replaced only by a successful
+/// one: after a failed or cancelled attempt the previous translation stays, labelled.
 struct TranslationOutputState: Equatable {
     enum Interruption: Equatable { case failed, cancelled }
-    var source: String
+    var origin: TranslationOutputOrigin
     var interruption: Interruption?
 }
 
@@ -343,8 +360,22 @@ struct TranslationOutputState: Equatable {
             case .cancelled: notes.append("以下是上一次的译文；本次翻译已取消。")
             }
         }
-        if let source = outputState?.source, source != input {
-            notes.append("原文已改动，以下译文对应改动前的原文。")
+        guard let origin = outputState?.origin else { return notes }
+        // The same text with another language pair, provider, model or Key is a different request (review P3-01).
+        let model = origin.model.map { " · \($0)" } ?? ""
+        let differences = origin.differences(text: input, languages: languages, provider: provider.wrappedValue,
+                                             configurationVersion: { app.keyChecks.configurationVersion(of: $0) })
+        for difference in differences {
+            switch difference {
+            case .text:
+                notes.append("原文已改动，以下译文对应改动前的原文。")
+            case .languages:
+                notes.append("语言已改动，以下译文按「\(origin.languages.source.title) → \(origin.languages.target.title)」翻译。")
+            case .provider:
+                notes.append("供应商已切换，以下译文由 \(origin.provider.title)\(model) 生成，不是当前所选供应商的结果。")
+            case .configuration:
+                notes.append("\(origin.provider.title) 的 Key 或模型已变更，以下译文由变更前的配置\(model)生成。")
+            }
         }
         return notes
     }
@@ -403,17 +434,20 @@ struct TranslationOutputState: Equatable {
     static func message(_ error: any Error) -> String {
         switch AIUtilityError.sanitized(error) {
         case .invalidRequest: "原文太长（上限约 24 KB，约 8000 个汉字），或自动检测无法确定语言（例如繁体中文、太短的文字）。可以分段翻译，或手动选择源语言。"
-        case .configurationBusy: "上一次翻译还没结束，请稍候再试。"
+        case .configurationBusy: "翻译期间 Key 有变动，或上一次翻译还没结束。这次没有发送，请稍候再试。"
         case .outputTruncated: "译文超过了「总输出上限」被截断，未作为结果使用。可以在 设置 → AI 供应商与模型 调大上限，或分段翻译。"
-        default: UserFacingError.text(error)
+        // A translation reads the saved Keys and the translation settings file; either may be unreadable (review P3-15).
+        default: UserFacingError.text(error, store: .keychainOrSettingsFile)
         }
     }
 
     private func translate() {
-        guard !translationBlocked, let selected = languages else { return }
+        guard !translationBlocked, !inputLocked, let selected = languages else { return }
         let text = input, selectedProvider = provider.wrappedValue, feature = feature
         // One run per feature across all windows; a second window waits for this one.
         guard let ticket = app.beginOperation(operation, owner: pageID) else { return }
+        // What this request is made with, recorded with its result (review P3-01).
+        let version = app.keyChecks.configurationVersion(of: selectedProvider)
         // The previous translation stays until this one succeeds (see TranslationOutputState).
         status = "正在请求所选模型…"
         let task = Task {
@@ -422,6 +456,7 @@ struct TranslationOutputState: Equatable {
                 // A larger saved output cap (and reasoning) takes longer: the fixed 30 s default would time out
                 // non-streaming requests that are still running and billed. Allow up to 180 s for large caps.
                 let timeout = await Self.timeout(for: selectedProvider, feature: feature, services: app.services)
+                let model = try? await app.services.configurations.models(provider: selectedProvider)[feature]
                 status = "正在请求所选模型…（最长等待 \(Int(timeout)) 秒）"
                 // Typed overload: the pair shown above, which is also the saved per-feature preference.
                 let result = try await app.services.translation.translateMeasured(text, provider: selectedProvider,
@@ -429,7 +464,11 @@ struct TranslationOutputState: Equatable {
                 try Task.checkCancellation()
                 guard app.isCurrent(ticket) else { return }
                 output = result.text
-                outputState = TranslationOutputState(source: text, interruption: nil)
+                // A Key or model change committed while this ran keeps the old version here, so the result is labelled.
+                let origin = TranslationOutputOrigin(text: text, languages: selected, provider: selectedProvider,
+                                                     model: result.requestedAPI ? model : nil,
+                                                     configurationVersion: version, requestedAPI: result.requestedAPI)
+                outputState = TranslationOutputState(origin: origin, interruption: nil)
                 status = result.requestedAPI ? "已收到译文。" : "检测到原文已经是目标语言，没有调用模型，原样显示。"
             } catch {
                 status = Self.message(error)

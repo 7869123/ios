@@ -57,7 +57,22 @@ public struct OpenAIUsageSnapshot: Sendable {
     /// nil means historical data could not be loaded, not zero usage.
     public let lifetime: [String: ModelTokenTotals]?
     public let persistence: UsagePersistenceStatus
+    /// Responses that could not be recorded under any model at all (unusable model ID, model table full). Responses
+    /// recorded under their model but without usage are counted separately in `responsesWithoutUsage`.
     public let untrackedResponses: Int
+
+    /// Responses of this app session whose usage was missing or invalid: counted under their model, never estimated
+    /// and not zero usage (review P3-06). Shown next to `untrackedResponses`, never folded into it.
+    public var sessionResponsesWithoutUsage: Int { Self.responsesWithoutUsage(session) }
+    /// The same for the stored history; nil when the history could not be loaded.
+    public var lifetimeResponsesWithoutUsage: Int? { lifetime.map(Self.responsesWithoutUsage) }
+
+    private static func responsesWithoutUsage(_ models: [String: ModelTokenTotals]) -> Int {
+        models.values.reduce(0) { total, model in
+            let sum = total.addingReportingOverflow(model.responsesWithoutUsage)
+            return sum.overflow ? Int.max : sum.partialValue
+        }
+    }
 }
 private struct UsageDocument: Codable {
     var version = 1

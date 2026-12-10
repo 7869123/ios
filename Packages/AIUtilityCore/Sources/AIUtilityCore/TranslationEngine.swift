@@ -298,6 +298,7 @@ public struct TranslationEngine: Sendable {
         let (observer, changes) = try await configurations.revisionEvents()
         let started = ContinuousClock().now
         let result: GenerationResult
+        let apiMilliseconds: Double
         do {
             guard await configurations.bindingRevision(provider: provider) == revision else { throw AIUtilityError.cancelled }
             // Another provider's key changed after the check: the prompt and text were checked against older keys.
@@ -314,17 +315,28 @@ public struct TranslationEngine: Sendable {
                 guard let value = try await group.next() else { throw AIUtilityError.cancelled }
                 return value
             }
+            apiMilliseconds = started.duration(to: ContinuousClock().now).milliseconds
             await configurations.removeRevisionObserver(observer)
-            await diagnostics.record(stage: .translationAPI, milliseconds: started.duration(to: ContinuousClock().now).milliseconds, outcome: .success)
         } catch {
             await configurations.removeRevisionObserver(observer)
             let failure = AIUtilityError.sanitized(error)
             await diagnostics.record(stage: .translationAPI, milliseconds: started.duration(to: ContinuousClock().now).milliseconds, outcome: .failure(failure))
             throw failure
         }
-        let currentRevision = await configurations.bindingRevision(provider: provider)
-        guard !Task.isCancelled, currentRevision == revision else { throw AIUtilityError.cancelled }
-        return try redacted.restore(result.text)
+        // The outcome is recorded only after the last configuration check and the placeholder restore (review P3-12):
+        // a response that is then dropped or fails closed is a failed translation, not a success. The time stays the
+        // provider call's own.
+        do {
+            let currentRevision = await configurations.bindingRevision(provider: provider)
+            guard !Task.isCancelled, currentRevision == revision else { throw AIUtilityError.cancelled }
+            let restored = try redacted.restore(result.text)
+            await diagnostics.record(stage: .translationAPI, milliseconds: apiMilliseconds, outcome: .success)
+            return restored
+        } catch {
+            let failure = AIUtilityError.sanitized(error)
+            await diagnostics.record(stage: .translationAPI, milliseconds: apiMilliseconds, outcome: .failure(failure))
+            throw failure
+        }
     }
 }
 
@@ -334,4 +346,45 @@ public struct TranslationOutput: Sendable, CustomStringConvertible, CustomReflec
     public let requestedAPI: Bool
     public var description: String { "<TranslationOutput: redacted>" }
     public var customMirror: Mirror { Mirror(self, children: ["output": "<redacted>"]) }
+}
+
+/// What a shown translation was made from (review P3-01): the source text, the language pair, the provider, the model
+/// bound when it was requested and the provider's configuration version at that time (the app's `KeyCheckTracker`
+/// version, bumped by every committed Key save, replacement, model switch or deletion). Pure value, no I/O: the app
+/// compares it with what its page shows now and labels a translation that no longer matches instead of presenting it
+/// as the current result.
+public struct TranslationOutputOrigin: Sendable, Equatable, CustomStringConvertible, CustomReflectable {
+    /// Why a shown translation no longer matches the page, in display order.
+    public enum Difference: Sendable, Equatable { case text, languages, provider, configuration }
+    public let text: String
+    public let languages: TranslationLanguages
+    public let provider: ProviderID
+    /// Bound model when the request started; nil when it could not be read.
+    public let model: String?
+    public let configurationVersion: UInt64
+    /// False when the text was already in the target language and was shown without a request; the provider and its
+    /// configuration then played no part in the result.
+    public let requestedAPI: Bool
+
+    public init(text: String, languages: TranslationLanguages, provider: ProviderID, model: String?,
+                configurationVersion: UInt64, requestedAPI: Bool) {
+        self.text = text; self.languages = languages; self.provider = provider; self.model = model
+        self.configurationVersion = configurationVersion; self.requestedAPI = requestedAPI
+    }
+
+    /// Compares with the page now. `languages` nil (still loading) is not reported as a change. `configurationVersion`
+    /// gives the current version of a provider; it is asked only for this origin's provider when that is still selected.
+    public func differences(text: String, languages: TranslationLanguages?, provider: ProviderID,
+                            configurationVersion: (ProviderID) -> UInt64) -> [Difference] {
+        var found: [Difference] = []
+        if text != self.text { found.append(.text) }
+        if let languages, languages != self.languages { found.append(.languages) }
+        guard requestedAPI else { return found }
+        if provider != self.provider { found.append(.provider) }
+        else if configurationVersion(provider) != self.configurationVersion { found.append(.configuration) }
+        return found
+    }
+
+    public var description: String { "<TranslationOutputOrigin: redacted>" }
+    public var customMirror: Mirror { Mirror(self, children: ["origin": "<redacted>"]) }
 }

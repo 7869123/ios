@@ -101,7 +101,9 @@ extension TranslationFeature {
             }
         } catch {
             if editor.fail(ticket) {
-                status = PromptStatus(feature: feature, text: "提示词读取失败，请切换功能后重试。", failed: true)
+                let text = AIUtilityError.sanitized(error) == .storageFailure
+                    ? "提示词读取失败：本机设置文件无法读取，请切换功能后重试。" : "提示词读取失败，请切换功能后重试。"
+                status = PromptStatus(feature: feature, text: text, failed: true)
             }
         }
     }
@@ -135,24 +137,33 @@ extension TranslationFeature {
                 }
             } catch {
                 if editor.fail(ticket) {
-                    let text = (error as? AIUtilityError) == .storageFailure ? "恢复默认失败：无法写入本机设置文件。" : "恢复默认失败。"
+                    let text = switch AIUtilityError.sanitized(error) {
+                    case .storageFailure: "恢复默认失败：无法读取或写入本机设置文件，原提示词没有改变，请稍后再试。"
+                    case .cancelled: "恢复默认已取消，原提示词没有改变。"
+                    default: "恢复默认失败，原提示词没有改变。"
+                    }
                     status = PromptStatus(feature: feature, text: text, failed: true)
                 }
             }
         }
     }
 
+    /// Only `invalidRequest` is about the prompt itself; any other failure says the prompt was fine (review P3-15).
     private static func saveFailure(_ error: any Error) -> String {
-        switch error as? AIUtilityError {
-        case .privacyViolation?:
+        switch AIUtilityError.sanitized(error) {
+        case .privacyViolation:
             "未保存：提示词里疑似包含 API Key、令牌、密码或邮箱等敏感信息，请删除后再保存。原来的提示词没有改变。"
-        case .storageFailure?:
+        case .storageFailure:
             // Also when a saved API Key cannot be read now: the prompt cannot be checked against it (2026-12-09).
-            "保存失败：暂时读不到已保存的 API Key，或无法写入本机设置文件。原来的提示词没有改变，请稍后再试。"
-        case .configurationBusy?:
+            "保存失败：暂时读不到已保存的 API Key（钥匙串），或无法写入本机设置文件。提示词本身没有问题，原来的提示词没有改变，请稍后再试。"
+        case .configurationBusy:
             "保存失败：保存期间 API Key 有变动。原来的提示词没有改变，请再保存一次。"
-        default:
+        case .invalidRequest:
             "保存失败：提示词不能为空，且不能超过 4096 字节。"
+        case .cancelled:
+            "保存已取消，原来的提示词没有改变。"
+        default:
+            "保存失败，原来的提示词没有改变，请稍后再试。"
         }
     }
 

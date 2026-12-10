@@ -212,6 +212,10 @@ struct LoadedScreenshot {
     var preview: UIImage?
     /// Latest recognition status, shown in every window; nil shows the introduction.
     var status: String?
+    /// The photo load running now (any window). While set, the image shown is about to be replaced: recognition and
+    /// translation stay off, and only the load holding this token may apply its image (review P3-02).
+    var loading: UUID?
+    var isLoading: Bool { loading != nil }
 }
 
 /// Translation-page operations that share state across windows.
@@ -295,8 +299,20 @@ extension ProviderID {
 }
 
 enum UserFacingError {
-    static func text(_ error: any Error) -> String {
+    /// The local store an operation reads or writes. `storageFailure` names it instead of always blaming the Keychain,
+    /// so a failed settings file is not mistaken for a bad Key or bad parameters (review P3-15). Pages that only touch
+    /// a settings file word their own storage message (prompts, reasoning, thresholds).
+    enum Store {
+        /// Keys and model bindings (Keychain).
+        case keychain
+        /// A translation reads both: saved Keys and the translation settings.
+        case keychainOrSettingsFile
+    }
+
+    static func text(_ error: any Error, store: Store = .keychain) -> String {
+        // One switch expression: it is the function's only statement, so each case is the returned text.
         switch AIUtilityError.sanitized(error) {
+        case .storageFailure: storageText(store)
         case .notConfigured: "请先在设置中保存此供应商的 Key 并绑定模型。"
         case .invalidCredential, .unauthorized: "Key 无效或已失效，请在设置中检查。原配置未被替换。"
         case .modelUnavailable: "该模型不可用或没有访问权限，请重新选择。"
@@ -308,11 +324,18 @@ enum UserFacingError {
         case .cancelled: "操作已取消。"
         case .budgetExceeded: "本次应用会话的调用预算已用尽，完全退出并重新打开 App 后恢复。"
         case .configurationBusy: "该供应商已有配置验证正在进行。"
-        case .storageFailure: "Keychain 当前不可访问或保存失败，原记录保持不变。"
         case .outputTruncated: "响应被截断，未作为成功结果使用。"
         case .contentRejected: "供应商拒绝生成此内容。"
         case .privacyViolation: "敏感信息占位符被改写，已拒绝该结果。"
         default: "操作未完成，请检查网络和配置后重试。"
+        }
+    }
+
+    static func storageText(_ store: Store) -> String {
+        switch store {
+        case .keychain: "钥匙串（Keychain）当前不可访问或保存失败，原记录保持不变。"
+        case .keychainOrSettingsFile:
+            "暂时读不到本机保存的 Key（钥匙串）或翻译设置文件，这次没有发送。请稍后再试，不需要修改 Key 或模型。"
         }
     }
 }

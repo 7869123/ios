@@ -85,6 +85,16 @@ extension ReasoningEffort {
         .task(id: key) { await load() }
     }
 
+    /// Names what failed: a parameter the model does not take, or the settings file (review P3-15).
+    static func saveFailure(_ error: any Error) -> String {
+        switch AIUtilityError.sanitized(error) {
+        case .invalidRequest: "保存失败：这个模型不支持所选强度，或上限不在 16–65536 之间。"
+        case .storageFailure: "保存失败：无法写入本机设置文件（可能存储空间不足）。设置本身有效，原设置保持不变，请稍后再试。"
+        case .cancelled: "保存已取消，原设置保持不变。"
+        default: "保存失败，原设置保持不变。"
+        }
+    }
+
     /// 16…4096 moves in 256s (first step up from below 256 lands on 256), 4096…65536 in 4096s.
     static func step(_ value: Int, up: Bool) -> Int {
         if up { return value < 256 ? 256 : value < 4096 ? min(4096, value + 256) : min(65_536, value + 4096) }
@@ -103,7 +113,9 @@ extension ReasoningEffort {
             loadedKey = key
         } catch {
             guard !Task.isCancelled, activeKey == key else { return }
-            message = "推理设置读取失败。"; failed = true
+            message = AIUtilityError.sanitized(error) == .storageFailure
+                ? "推理设置读取失败：本机设置文件无法读取，请稍后再试。" : "推理设置读取失败。"
+            failed = true
             loadedKey = key
         }
     }
@@ -122,7 +134,7 @@ extension ReasoningEffort {
                     saved = (effort, budget); self.effort = effort; self.budget = budget
                 }
             } catch {
-                outcome = ("保存失败：这个模型不支持所选强度，或上限不在 16–65536 之间。", true)
+                outcome = (Self.saveFailure(error), true)
             }
             if savingKey == key { savingKey = nil }
             if activeKey == key { message = outcome.message; failed = outcome.failed }
@@ -176,7 +188,7 @@ extension ReasoningEffort {
                     Button("保存") { saveThreshold(currency) }.buttonStyle(.bordered)
                 }
             }
-            Text("设置了阈值时，App 在前台最多每 5 分钟查询一次（不设阈值就不查询，也不占用翻译的会话请求次数）；余额低于阈值时在首页提醒，关闭前一直保留，回到阈值以上后再次低于才会再提醒。两种币种分别设置，不做汇率换算。查询使用已保存的 DeepSeek Key，不调用模型、不产生费用。更换或删除 Key 后，旧账户的余额和提醒会被清除，阈值保留。")
+            Text("设置了阈值时，App 在前台最多每 5 分钟查询一次（不设阈值就不查询，也不占用翻译的会话请求次数）；余额等于或低于阈值时在首页提醒，关闭前一直保留，回到阈值以上后再次降到阈值或以下才会再提醒。两种币种分别设置，不做汇率换算。查询使用已保存的 DeepSeek Key，不调用模型、不产生费用。更换或删除 Key 后，旧账户的余额和提醒会被清除，阈值保留。")
                 .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
             if let note = app.balanceMonitoringNote {
                 Label(note, systemImage: "pause.circle").font(.caption).foregroundStyle(UtilityTheme.poc)
@@ -235,7 +247,10 @@ extension ReasoningEffort {
                 try await app.services.deepSeekBalance.setThreshold(value, for: currency)
                 message = value == nil ? "已关闭 \(currency.rawValue) 低余额提醒。" : "已保存 \(currency.rawValue) 提醒阈值。"
                 await app.reloadLowBalanceAlerts() // The alert measured against the old threshold is withdrawn.
-            } catch { message = "阈值保存失败。" }
+            } catch {
+                message = AIUtilityError.sanitized(error) == .storageFailure
+                    ? "阈值保存失败：无法写入本机设置文件，原阈值保持不变，请稍后再试。" : "阈值保存失败，原阈值保持不变。"
+            }
         }
     }
 }
@@ -255,17 +270,19 @@ extension ReasoningEffort {
                 }
             }
             if let snapshot {
-                section("本次打开 App 以来", snapshot.session)
+                section("本次打开 App 以来", snapshot.session, withoutUsage: snapshot.sessionResponsesWithoutUsage)
                 if let lifetime = snapshot.lifetime {
-                    section("本机累计", lifetime)
+                    section("本机累计", lifetime, withoutUsage: snapshot.lifetimeResponsesWithoutUsage ?? 0)
                 } else {
                     Text("本机累计记录读取失败（不是零用量）。").font(.caption).foregroundStyle(UtilityTheme.poc)
                 }
                 if snapshot.persistence == .writeFailed {
                     Text("最近的用量没能写入本机记录。").font(.caption).foregroundStyle(UtilityTheme.poc)
                 }
+                // Not the same as responses without usage above: these could not be recorded under any model (review P3-06).
                 if snapshot.untrackedResponses > 0 {
-                    Text("有 \(snapshot.untrackedResponses) 次响应没有返回用量，未计入。").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
+                    Text("另有 \(snapshot.untrackedResponses) 次响应因模型名无法识别或记录的模型过多，没有计入任何模型（本次打开 App 以来）。")
+                        .font(.caption).foregroundStyle(UtilityTheme.poc)
                 }
             }
             Text(OpenAIUsageSnapshot.scope).font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
@@ -273,8 +290,13 @@ extension ReasoningEffort {
         .task { snapshot = await app.services.openAIUsage.snapshot() }
     }
 
-    @ViewBuilder private func section(_ title: String, _ models: [String: ModelTokenTotals]) -> some View {
+    /// `withoutUsage`: responses counted under a model whose usage was missing; their tokens are unknown, not zero.
+    @ViewBuilder private func section(_ title: String, _ models: [String: ModelTokenTotals], withoutUsage: Int) -> some View {
         Text(title).font(.subheadline.bold())
+        if withoutUsage > 0 {
+            Text("其中 \(withoutUsage) 次响应没有返回用量，未计入下方 tokens（不是零用量）。")
+                .font(.caption).foregroundStyle(UtilityTheme.poc)
+        }
         if models.isEmpty {
             Text("暂无记录。").font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
         } else {
@@ -284,9 +306,10 @@ extension ReasoningEffort {
                         HStack {
                             Text(model).font(.caption.monospaced()).lineLimit(1)
                             Spacer()
-                            Text("\(totals.totalTokens) tokens").font(.caption.monospacedDigit().bold())
+                            Text(totals.responsesWithActualUsage > 0 ? "\(totals.totalTokens) tokens" : "用量未知")
+                                .font(.caption.monospacedDigit().bold())
                         }
-                        Text("输入 \(totals.inputTokens) · 输出 \(totals.outputTokens)\(totals.responsesWithReasoningDetail > 0 ? "（含推理 \(totals.reasoningTokens)）" : "") · \(totals.responsesWithActualUsage) 次响应")
+                        Text("输入 \(totals.inputTokens) · 输出 \(totals.outputTokens)\(totals.responsesWithReasoningDetail > 0 ? "（含推理 \(totals.reasoningTokens)）" : "") · \(totals.responsesWithActualUsage) 次响应有用量\(totals.responsesWithoutUsage > 0 ? " · \(totals.responsesWithoutUsage) 次没有用量" : "")")
                             .font(.caption2).foregroundStyle(UtilityTheme.inkSecondary)
                     }
                 }

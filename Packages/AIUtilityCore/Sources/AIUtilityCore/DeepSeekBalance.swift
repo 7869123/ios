@@ -47,13 +47,18 @@ public struct BalanceSnapshot: Sendable {
     public let status: BalanceQueryStatus
     public let alertPersistenceFailed: Bool
 }
-/// One currency at or below its reminder threshold. The monitor keeps it, bound to the Key it was measured with, until
-/// the user dismisses it, the balance recovers above the threshold, the threshold changes or the Key is replaced/deleted.
+/// One currency at or below its reminder threshold (equal counts, see `isLow`). The monitor keeps it, bound to the Key
+/// it was measured with, until the user dismisses it, the balance recovers above the threshold, the threshold changes
+/// or the Key is replaced/deleted.
 public struct LowBalanceEvent: Sendable, Equatable {
     public let currency: BalanceCurrency
     public let total: Decimal
     public let threshold: Decimal
     public let checkedAt: Date
+
+    /// The one comparison rule for alerts and their wording (review P3-07): a balance equal to the threshold counts as
+    /// low, so the app says 「不高于」/「已降到…或以下」, never 「低于」.
+    public static func isLow(_ total: Decimal, threshold: Decimal) -> Bool { total <= threshold }
 }
 private struct StoredLowBalance: Codable, Equatable {
     var total: Decimal
@@ -274,7 +279,7 @@ public actor DeepSeekBalanceMonitor {
         var events: [LowBalanceEvent] = []
         for amount in balance.amounts {
             guard let threshold = value.thresholds[amount.currency] else { continue }
-            if amount.total <= threshold {
+            if LowBalanceEvent.isLow(amount.total, threshold: threshold) {
                 if value.notified.insert(amount.currency).inserted {
                     value.pending[amount.currency] = StoredLowBalance(total: amount.total, threshold: threshold, checkedAt: now)
                     events.append(LowBalanceEvent(currency: amount.currency, total: amount.total, threshold: threshold, checkedAt: now))

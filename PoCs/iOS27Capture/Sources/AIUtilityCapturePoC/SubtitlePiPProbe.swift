@@ -1,3 +1,45 @@
+// Portable caption-frame helpers (review L06). No Apple frameworks, so they are tested on Linux and macOS; how the text
+// actually looks in PiP on a device is unverified (技术诊断 · 未验收).
+
+/// Longest end of `text` that `fits` accepts, so the newest words are what the PiP frame shows. `fits` measures with the
+/// real font and box (on iOS: `NSString.boundingRect`), so CJK, Latin and line wrapping are all measured, not guessed
+/// from a character count. A cut start gets a leading "…"; when it cuts a Latin word (letters or digits up to the next
+/// space) it moves to the next word if that still fits; CJK text is cut at any character. Every returned value was
+/// accepted by `fits` (or is empty when not even one character fits). At most the last `limit` characters are
+/// considered (far more than three lines of the narrowest glyphs), so a long session costs a bounded measurement.
+func captionTail(_ text: String, limit: Int = 1_000, fits: (String) -> Bool) -> String {
+    let characters = Array(text.suffix(max(0, limit)))
+    let whole = String(characters)
+    if characters.count == text.count, fits(whole) { return whole }
+    func candidate(_ start: Int) -> String {
+        let tail = String(characters[start...]).drop(while: \.isWhitespace)
+        return tail.isEmpty ? "" : "…" + String(tail)
+    }
+    // `low` never fits (or is the cut-off start); `high` fits. Binary search for the earliest start that fits.
+    var low = 0, high = characters.count
+    if characters.count < text.count, fits(candidate(0)) { high = 0 }
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if fits(candidate(middle)) { high = middle } else { low = middle }
+    }
+    let best = candidate(high)
+    func latin(_ character: Character) -> Bool { character.isASCII && (character.isLetter || character.isNumber) }
+    guard high > 0, !best.isEmpty, latin(characters[high - 1]), latin(characters[high]),
+          let space = characters[high...].firstIndex(where: \.isWhitespace),
+          characters[high..<space].allSatisfy(latin) else { return best }
+    // Starts mid-word: begin at the next word instead, if one follows and it still fits.
+    let atWord = candidate(space)
+    return !atWord.isEmpty && fits(atWord) ? atWord : best
+}
+
+/// Runs `body` only after `lock` succeeded (0, `kCVReturnSuccess`), and unlocks exactly what was locked, also when
+/// `body` throws. A failed lock throws `failure` without touching the buffer (review L06).
+func withLockedBuffer(lock: () -> Int32, unlock: () -> Void, failure: any Error, _ body: () throws -> Void) throws {
+    guard lock() == 0 else { throw failure }
+    defer { unlock() }
+    try body()
+}
+
 #if os(iOS)
 import UIKit
 import Combine
@@ -139,21 +181,33 @@ private final class PlaybackState: @unchecked Sendable {
                           kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()] as CFDictionary
         guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attributes, &pixelBuffer) == kCVReturnSuccess,
               let pixelBuffer else { throw ProbeError.frameCreationFailed }
-        CVPixelBufferLockBaseAddress(pixelBuffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
-        let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let context = CGContext(data: CVPixelBufferGetBaseAddress(pixelBuffer), width: width, height: height,
-            bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
-            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmap) else { throw ProbeError.frameCreationFailed }
-        context.setFillColor(UIColor.black.cgColor); context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-        context.translateBy(x: 0, y: CGFloat(height)); context.scaleBy(x: 1, y: -1)
-        UIGraphicsPushContext(context)
-        let paragraph = NSMutableParagraphStyle(); paragraph.alignment = .center
-        // The newest words matter for live captions: draw the end of the text (it used to freeze on the first 400
-        // characters after a dozen seconds of speech). About three lines fit at this size.
-        (String(caption.suffix(90)) as NSString).draw(in: CGRect(x: 24, y: 24, width: CGFloat(width - 48), height: CGFloat(height - 48)),
-            withAttributes: [.font: UIFont.systemFont(ofSize: 34), .foregroundColor: UIColor.white, .paragraphStyle: paragraph])
-        UIGraphicsPopContext()
+        // Draw only into a buffer whose base address really is locked, and unlock it before it is enqueued (review L06).
+        try withLockedBuffer(lock: { CVPixelBufferLockBaseAddress(pixelBuffer, []) },
+                             unlock: { _ = CVPixelBufferUnlockBaseAddress(pixelBuffer, []) },
+                             failure: ProbeError.frameCreationFailed) {
+            let bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer),
+                  let context = CGContext(data: base, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmap) else { throw ProbeError.frameCreationFailed }
+            context.setFillColor(UIColor.black.cgColor); context.fill(CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+            context.translateBy(x: 0, y: CGFloat(height)); context.scaleBy(x: 1, y: -1)
+            UIGraphicsPushContext(context)
+            defer { UIGraphicsPopContext() }
+            let paragraph = NSMutableParagraphStyle(); paragraph.alignment = .center; paragraph.lineBreakMode = .byWordWrapping
+            let textAttributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 34),
+                                                                 .foregroundColor: UIColor.white, .paragraphStyle: paragraph]
+            let box = CGRect(x: 24, y: 24, width: CGFloat(width - 48), height: CGFloat(height - 48))
+            let options: NSStringDrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+            // The newest words matter for live captions: draw the longest end of the text that the box really holds,
+            // measured with the same font, box and options as the drawing (CJK and Latin differ in width).
+            let shown = captionTail(caption) { candidate in
+                let needed = (candidate as NSString).boundingRect(with: CGSize(width: box.width, height: .greatestFiniteMagnitude),
+                                                                  options: options, attributes: textAttributes, context: nil)
+                return needed.width <= box.width + 0.5 && needed.height <= box.height
+            }
+            (shown as NSString).draw(with: box, options: options, attributes: textAttributes, context: nil)
+        }
         var description: CMVideoFormatDescription?
         guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
             formatDescriptionOut: &description) == noErr, let description else { throw ProbeError.frameCreationFailed }

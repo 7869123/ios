@@ -13,6 +13,9 @@ struct WallpaperDraft: Identifiable {
     let data: Data?
     var layout: WallpaperLayout
     var scrim: Double
+    /// Size of the window the edit was started in (`\.windowSize`; zero before its first layout), so the preview uses
+    /// this window's proportions, not another window's (review P3-11).
+    var window: CGSize
 }
 
 /// Full-screen preview: the frame uses the current window's aspect ratio (portrait or landscape),
@@ -22,6 +25,9 @@ struct WallpaperDraft: Identifiable {
     /// The slot being edited, fixed for the editor's lifetime.
     let scheme: WallpaperScheme
     let onSave: (WallpaperLayout, Double) -> Void
+    /// The opening window's size, used until this cover reports its own (`\.windowSize`).
+    private let openingWindow: CGSize
+    @Environment(\.windowSize) private var windowSize
     @Environment(\.dismiss) private var dismiss
     @Environment(AppearanceStore.self) private var appearance: AppearanceStore?
     @State private var layout: WallpaperLayout
@@ -36,13 +42,14 @@ struct WallpaperDraft: Identifiable {
         self.onSave = onSave
         _layout = State(initialValue: draft.layout)
         _scrim = State(initialValue: draft.scrim)
-        let window = WindowMetrics.size
+        openingWindow = draft.window
+        let window = WindowMetrics.resolved(draft.window)
         _landscape = State(initialValue: window.width > window.height)
     }
 
-    /// Aspect of the device window in the chosen orientation.
+    /// Aspect of this window (the one the editor covers) in the chosen orientation.
     private var target: CGSize {
-        let window = WindowMetrics.size
+        let window = WindowMetrics.resolved(windowSize.width > 0 && windowSize.height > 0 ? windowSize : openingWindow)
         let short = min(window.width, window.height), long = max(window.width, window.height)
         return landscape ? CGSize(width: long, height: short) : CGSize(width: short, height: long)
     }
@@ -175,6 +182,8 @@ struct WallpaperDraft: Identifiable {
 @MainActor struct WallpaperSettingsCard: View {
     @Environment(WallpaperStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    /// This card's own window (several windows may show settings at different sizes).
+    @Environment(\.windowSize) private var windowSize
     @State private var photoItem: PhotosPickerItem?
     @State private var importingFile = false
     @State private var choosingPhoto = false
@@ -198,7 +207,7 @@ struct WallpaperDraft: Identifiable {
             Text("浅色和深色模式各用一张壁纸，分别设置。默认深色壁纸为夜晚版插画。选择一张图片作为页面背景，图片只保存在本机 App 目录，会缩小到长边 3000 像素并去除位置等元数据，不会上传。")
                 .font(.caption).foregroundStyle(UtilityTheme.inkSecondary)
             if let image = store.image {
-                WindowThumbnail(image: image, layout: store.layout, scrim: store.scrim)
+                WindowThumbnail(image: image, layout: store.layout, scrim: store.scrim, window: windowSize)
                     .environment(\.colorScheme, editingScheme)
             }
             ViewThatFits(in: .horizontal) {
@@ -246,22 +255,31 @@ struct WallpaperDraft: Identifiable {
                 let target = store.editing
                 let slot = store.slot(target)
                 if let image = slot.image {
-                    draft = WallpaperDraft(scheme: target, image: image, data: nil, layout: slot.layout, scrim: slot.scrim)
+                    draft = WallpaperDraft(scheme: target, image: image, data: nil, layout: slot.layout, scrim: slot.scrim,
+                                           window: windowSize)
                 }
             } label: { Label("调整位置", systemImage: "arrow.up.and.down.and.arrow.left.and.right") }
                 .buttonStyle(.bordered).disabled(loading)
         }
         if store.mode == .custom || (store.mode == .plain && store.hasBundledDefault) {
-            Button { store.restoreDefault(); message = "已使用默认壁纸。" } label: {
+            Button { message = Self.switchMessage("已使用默认壁纸。", store.restoreDefault()) } label: {
                 Label("使用默认壁纸", systemImage: "arrow.uturn.backward")
             }
             .buttonStyle(.bordered).disabled(loading)
         }
         if store.mode != .plain {
-            Button(role: .destructive) { store.usePlainBackdrop(); message = "已改为纯色背景。" } label: {
+            Button(role: .destructive) { message = Self.switchMessage("已改为纯色背景。", store.usePlainBackdrop()) } label: {
                 Label("纯色背景", systemImage: "square.slash")
             }
             .buttonStyle(.bordered).disabled(loading)
+        }
+    }
+
+    /// The background switch always applies; a custom image that could not be deleted is said so (review P3-10).
+    private static func switchMessage(_ switched: String, _ removal: CustomImageRemoval) -> String {
+        switch removal {
+        case .removed: switched
+        case .failed: switched + "但原来的自定义图片没能从本机删除，下次打开 App 时会再尝试删除。"
         }
     }
 
@@ -301,7 +319,7 @@ struct WallpaperDraft: Identifiable {
             guard let image = UIImage(data: prepared) else { message = "图片格式不受支持。"; return }
             message = nil
             draft = WallpaperDraft(scheme: target, image: image, data: prepared, layout: WallpaperLayout(),
-                                   scrim: store.slot(target).scrim)
+                                   scrim: store.slot(target).scrim, window: windowSize)
         } catch {
             message = "图片格式不受支持或文件已损坏。"
         }
@@ -323,10 +341,12 @@ private struct WindowThumbnail: View {
     let image: UIImage
     let layout: WallpaperLayout
     let scrim: Double
+    /// The window showing this thumbnail (`\.windowSize`), not any first scene.
+    let window: CGSize
     var body: some View {
-        let window = WindowMetrics.size
+        let shown = WindowMetrics.resolved(window)
         let height: CGFloat = 120
-        let size = CGSize(width: height * window.width / max(window.height, 1), height: height)
+        let size = CGSize(width: height * shown.width / max(shown.height, 1), height: height)
         ZStack {
             WallpaperCanvas(image: image, layout: layout, container: size)
             UtilityTheme.halo.opacity(scrim)

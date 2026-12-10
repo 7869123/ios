@@ -55,6 +55,15 @@ enum WallpaperError: Error {
     case unreadable, encodeFailed
 }
 
+/// What happened to a slot's custom image file when the background was switched away from it (review P3-10). The
+/// switch itself always applies; this says whether the old image really left the device.
+enum CustomImageRemoval: Equatable, Sendable {
+    /// Deleted, or there was no custom image file.
+    case removed
+    /// The file is still there; the next launch tries again.
+    case failed
+}
+
 enum WallpaperMode: String, Sendable {
     /// User-chosen image stored locally.
     case custom
@@ -140,6 +149,9 @@ struct WallpaperSlot {
                                           zoom: max(1, defaults.double(forKey: keys.zoom)))
         }
         if defaults.object(forKey: keys.scrim) != nil { slot.scrim = defaults.double(forKey: keys.scrim) }
+        // A custom image left behind by a failed deletion (the slot was switched to the default or plain backdrop) is
+        // not used any more: try again to remove it.
+        if stored == .bundled || stored == .plain, customImage != nil { _ = removeCustomImage(scheme) }
         return slot
     }
 
@@ -173,10 +185,11 @@ struct WallpaperSlot {
         defaults.set(clamped, forKey: keys.scrim)
     }
 
-    /// Deletes the editing slot's custom image and shows its bundled default (or the plain backdrop).
-    func restoreDefault() {
+    /// Shows the editing slot's bundled default (or the plain backdrop) and deletes its custom image. The background
+    /// switches either way; the result says whether the old image was really deleted.
+    @discardableResult func restoreDefault() -> CustomImageRemoval {
         let scheme = editing
-        try? FileManager.default.removeItem(at: Self.fileURL(scheme))
+        let removal = Self.removeCustomImage(scheme)
         if let bundled = Self.bundledImage(scheme) {
             slots[scheme]?.image = bundled
             setMode(.bundled, for: scheme)
@@ -184,17 +197,28 @@ struct WallpaperSlot {
         } else {
             usePlainBackdrop(for: scheme)
         }
+        return removal
     }
 
-    /// Plain designed backdrop for the editing slot; deletes its custom image.
-    func usePlainBackdrop() {
-        usePlainBackdrop(for: editing)
+    /// Plain designed backdrop for the editing slot; deletes its custom image (see `restoreDefault()` for the result).
+    @discardableResult func usePlainBackdrop() -> CustomImageRemoval {
+        let scheme = editing
+        let removal = Self.removeCustomImage(scheme)
+        usePlainBackdrop(for: scheme)
+        return removal
     }
 
     private func usePlainBackdrop(for scheme: WallpaperScheme) {
-        try? FileManager.default.removeItem(at: Self.fileURL(scheme))
         slots[scheme]?.image = nil
         setMode(.plain, for: scheme)
+    }
+
+    /// Deletes `scheme`'s custom image file. A missing file counts as removed; any other failure is reported only if
+    /// the file is really still there.
+    private static func removeCustomImage(_ scheme: WallpaperScheme) -> CustomImageRemoval {
+        let url = fileURL(scheme)
+        do { try FileManager.default.removeItem(at: url); return .removed }
+        catch { return FileManager.default.fileExists(atPath: url.path) ? .failed : .removed }
     }
 
     private func setMode(_ mode: WallpaperMode, for scheme: WallpaperScheme) {
@@ -256,11 +280,21 @@ extension EnvironmentValues {
     }
 }
 
-/// Current window size (follows rotation, Split View and Stage Manager).
+/// Fallback window size, only for a view that has no `\.windowSize` yet (before RootView's first layout). Views read the
+/// size of their own window from `\.windowSize`: with several windows, any scene here may be another window's
+/// (review P3-11). Prefers the foreground key window over an arbitrary first scene.
 @MainActor enum WindowMetrics {
     static var size: CGSize {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-        return scene?.windows.first?.bounds.size ?? scene?.screen.bounds.size ?? CGSize(width: 744, height: 1133)
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let active = scenes.filter { $0.activationState == .foregroundActive }
+        let scene = active.first { $0.windows.contains(where: \.isKeyWindow) } ?? active.first ?? scenes.first
+        let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+        return window?.bounds.size ?? scene?.screen.bounds.size ?? CGSize(width: 744, height: 1133)
+    }
+
+    /// `measured` (this view's own window, from `\.windowSize`) when known, else the fallback above.
+    static func resolved(_ measured: CGSize) -> CGSize {
+        measured.width > 0 && measured.height > 0 ? measured : size
     }
 }
 
@@ -290,7 +324,7 @@ struct WindowAlignedWallpaper: View {
     var body: some View {
         GeometryReader { proxy in
             let frame = proxy.frame(in: .global)
-            let window = windowSize == .zero ? WindowMetrics.size : windowSize
+            let window = WindowMetrics.resolved(windowSize)
             ZStack(alignment: .topLeading) {
                 WallpaperCanvas(image: image, layout: layout, container: window)
                     .offset(x: -frame.minX, y: -frame.minY)

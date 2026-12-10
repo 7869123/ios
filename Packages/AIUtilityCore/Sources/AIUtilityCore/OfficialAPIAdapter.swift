@@ -147,7 +147,7 @@ public struct OfficialAPIAdapter: AIProviderAdapter {
                 }
                 let blocks = messages.flatMap { $0.content ?? [] }
                 guard !blocks.contains(where: { $0.type == "refusal" }) else { throw AIUtilityError.contentRejected }
-                text = blocks.filter { $0.type == "output_text" }.compactMap(\.text).joined(separator: "\n")
+                text = try Self.selectedText(blocks, type: "output_text")
                 tokens = response.usage?.output_tokens
             case .anthropic:
                 let response = try JSONDecoder().decode(AnthropicResponse.self, from: data)
@@ -155,7 +155,7 @@ public struct OfficialAPIAdapter: AIProviderAdapter {
                 if response.stop_reason == "refusal" { throw AIUtilityError.contentRejected }
                 if response.content.contains(where: { $0.type == "refusal" }) { throw AIUtilityError.contentRejected }
                 guard ["end_turn", "stop_sequence"].contains(response.stop_reason) else { throw AIUtilityError.malformedResponse }
-                text = response.content.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")
+                text = try Self.selectedText(response.content, type: "text")
                 tokens = response.usage?.output_tokens
             case .deepSeek:
                 let response = try JSONDecoder().decode(DeepSeekResponse.self, from: data)
@@ -173,6 +173,17 @@ public struct OfficialAPIAdapter: AIProviderAdapter {
             try Task.checkCancellation()
             return GenerationResult(text: text, outputTokens: tokens, usage: actualUsage)
         } catch { throw error is DecodingError ? AIUtilityError.malformedResponse : AIUtilityError.sanitized(error) }
+    }
+
+    /// Joins every block of `type`. A selected block without text fails the whole response (review P3-13): skipping it
+    /// would accept a translation with a missing part.
+    private static func selectedText(_ blocks: [ContentBlock], type: String) throws -> String {
+        var parts: [String] = []
+        for block in blocks where block.type == type {
+            guard let text = block.text else { throw AIUtilityError.malformedResponse }
+            parts.append(text)
+        }
+        return parts.joined(separator: "\n")
     }
 
     static func classify(_ response: HTTPResponse, isGeneration: Bool) -> AIUtilityError {
