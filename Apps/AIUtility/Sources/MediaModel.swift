@@ -343,7 +343,10 @@ func isOutOfSpace(_ error: any Error) -> Bool {
     return false
 }
 
-/// Page text for a result or share file that could not be written.
-func exportFailureMessage(_ error: MediaError) -> String {
-    error == .storageFull ? "无法写入结果文件：存储空间不足，请清理空间后再试。" : "无法写入结果文件：本机临时文件夹暂时无法写入，请稍后再试。"
+/// Page text for a result or share file that could not be written. Takes `any Error` because a plain `catch`
+/// around a typed-throwing call still binds `any Error`; anything that is not a `MediaError` is classified the
+/// same way `temporaryExport` classifies it.
+func exportFailureMessage(_ error: any Error) -> String {
+    let full = (error as? MediaError).map { $0 == .storageFull } ?? isOutOfSpace(error)
+    return full ? "无法写入结果文件：存储空间不足，请清理空间后再试。" : "无法写入结果文件：本机临时文件夹暂时无法写入，请稍后再试。"
 }
