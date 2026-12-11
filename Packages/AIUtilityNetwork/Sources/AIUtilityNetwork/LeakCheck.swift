@@ -447,6 +447,11 @@ public enum LeakAnalysis {
         }
         let unexpected = comparable.filter { !httpsIPs.contains($0) }.sorted()
         let matched = comparable.filter { httpsIPs.contains($0) }.sorted()
+        // A native answer cannot supply missing evidence about what the page itself observed.
+        // A relay sharing the native address is still not a comparable page candidate.
+        let hasComparablePageAddress = comparable.contains { ip in
+            sources[ip]?.contains { $0 == .webHost || $0 == .webReflexive } == true
+        }
         // Every address must be explained (equal to a web exit). Any that cannot be compared keeps the
         // check from being clear, whichever family it is in and whichever probe saw it.
         let uncompared = udp.subtracting(comparable).sorted()
@@ -504,6 +509,11 @@ public enum LeakAnalysis {
             out.append(LeakFinding(kind: .webRTC, severity: .inconclusive, title: "WebRTC / UDP：证据不足",
                                    detail: "已取到的 UDP 地址与网页出口一致（" + describeUDP(matched, sources, o) + "），但"
                                     + unfinished.joined(separator: "、") + "没有完成，它们可能看到别的地址，不能判断。"))
+        } else if !matched.isEmpty, !hasComparablePageAddress {
+            out.append(LeakFinding(kind: .webRTC, severity: tunnelOn ? .inconclusive : .info,
+                                   title: tunnelOn ? "WebRTC / UDP：证据不足" : "WebRTC / UDP 出口信息",
+                                   detail: "App 原生 STUN 的结果与网页出口一致（" + describeUDP(matched, sources, o)
+                                    + "），但网页 WebRTC 收集完成后没有提供可比较的公网候选地址，无法判断网页能看到的公网出口。"))
         } else if !matched.isEmpty {
             out.append(LeakFinding(kind: .webRTC, severity: .clear, title: "WebRTC / UDP 未发现异常",
                                    detail: "STUN 和网页 WebRTC 都完成了，看到的公网地址都与网页出口一致："

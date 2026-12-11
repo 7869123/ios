@@ -116,6 +116,42 @@ func invalidKeyRollsBackAllBindings(_ provider: ProviderID) async throws {
     #expect(await transport.requests.count == 1)
 }
 
+@Test func credentialSnapshotTracksAbsentConfiguredAndRemovedProviders() async throws {
+    let store = TestCredentialStore()
+    let transport = ScriptedTransport([success(.deepSeek)])
+    let coordinator = ConfigurationCoordinator(store: store, gateway: gateway(.deepSeek, transport))
+    let empty = try await coordinator.credentialSnapshot()
+    #expect(empty.configurations.isEmpty)
+    #expect(Set(empty.revisions.keys) == Set(ProviderID.allCases))
+    #expect(empty.revisions.values.allSatisfy { $0 == 0 })
+    #expect(await coordinator.revisionsMatch(empty.revisions))
+    var incomplete = empty.revisions
+    incomplete.removeValue(forKey: .anthropic)
+    #expect(await coordinator.revisionsMatch(incomplete) == false)
+
+    try await coordinator.saveKey(provider: .deepSeek, key: APIKey("fixture-secondary-key"),
+                                  models: [.videoSubtitle: "fixture-model"])
+    let configured = try await coordinator.credentialSnapshot()
+    #expect(configured.configurations.count == 1)
+    #expect(configured.configurations[.deepSeek]?.key.withValue { $0 == "fixture-secondary-key" } == true)
+    #expect(configured.revisions[.deepSeek] == 1)
+    #expect(configured.revisions[.openAI] == 0)
+    #expect(await coordinator.revisionsMatch(empty.revisions) == false)
+    #expect(await coordinator.revisionsMatch(configured.revisions))
+
+    store.failReads([.deepSeek])
+    await #expect(throws: AIUtilityError.storageFailure) { _ = try await coordinator.credentialSnapshot() }
+    store.failReads([])
+    try await coordinator.removeKey(provider: .deepSeek)
+    let removed = try await coordinator.credentialSnapshot()
+    #expect(removed.configurations.isEmpty)
+    #expect(removed.revisions[.deepSeek] == 2)
+    #expect(await coordinator.revisionsMatch(configured.revisions) == false)
+    #expect(await coordinator.revisionsMatch(empty.revisions) == false)
+    #expect(await coordinator.revisionsMatch(removed.revisions))
+    #expect(await transport.requests.count == 1)
+}
+
 @Test func removingAKeyDeletesBindingsWithoutNetworkAndBumpsTheRevision() async throws {
     let store = TestCredentialStore()
     try store.replace(provider: .openAI, configuration: ProviderConfiguration(key: try APIKey("sk-test-remove"),

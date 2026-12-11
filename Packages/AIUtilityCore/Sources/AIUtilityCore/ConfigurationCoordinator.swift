@@ -6,7 +6,8 @@ public actor ConfigurationCoordinator {
     private let store: any CredentialStore
     private let gateway: ProviderGateway
     private var editing = Set<ProviderID>()
-    private var revisions: [ProviderID: UInt64] = [:]
+    // Include providers that have never been configured in every snapshot and change event.
+    private var revisions = Dictionary(uniqueKeysWithValues: ProviderID.allCases.map { ($0, UInt64.zero) })
     private var revisionObservers: [UUID: AsyncStream<[ProviderID: UInt64]>.Continuation] = [:]
     public init(store: any CredentialStore, gateway: ProviderGateway) { self.store = store; self.gateway = gateway }
     deinit { revisionObservers.values.forEach { $0.finish() } }
@@ -22,6 +23,31 @@ public actor ConfigurationCoordinator {
         (try configuration(provider: provider, feature: feature), revisions[provider, default: 0])
     }
     public func bindingRevision(provider: ProviderID) -> UInt64 { revisions[provider, default: 0] }
+
+    /// One actor turn captures presence, absence and all binding revisions. Read failures propagate.
+    func credentialSnapshot() throws -> (configurations: [ProviderID: ProviderConfiguration], revisions: [ProviderID: UInt64]) {
+        guard !Task.isCancelled else { throw AIUtilityError.cancelled }
+        var configurations: [ProviderID: ProviderConfiguration] = [:]
+        for provider in ProviderID.allCases {
+            configurations[provider] = try load(provider)
+        }
+        return (configurations, revisions)
+    }
+
+    func revisionsMatch(_ expected: [ProviderID: UInt64]) -> Bool {
+        revisions == expected
+    }
+
+    /// Reserve all provider edits across the preferences actor hop so the checked keys remain current through write.
+    func savePrompt(_ prompt: String, for feature: TranslationFeature, preferences: TranslationPreferences) async throws {
+        guard !Task.isCancelled else { throw AIUtilityError.cancelled }
+        guard editing.isEmpty else { throw AIUtilityError.configurationBusy }
+        editing = Set(ProviderID.allCases)
+        defer { editing.removeAll() }
+        let saved = try credentialSnapshot()
+        try await preferences.savePrompt(prompt, for: feature, rejecting: saved.configurations.values.map(\.key))
+    }
+
     func revisionEvents() throws -> (UUID, AsyncStream<[ProviderID: UInt64]>) {
         guard revisionObservers.count < 64 else { throw AIUtilityError.budgetExceeded }
         let id = UUID()
