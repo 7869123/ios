@@ -25,6 +25,92 @@ struct TrustedVersionTests {
         return (id, file)
     }
 
+    private func interruptedSaveWithOwner(_ h: Harness) throws -> (DownloadID, DownloadedFile, DownloadedFile) {
+        let (id, pending) = try interruptedSave(h)
+        let folder = UUID(), fileID = UUID(), name = fileID.uuidString + ".png"
+        let stage = try h.files.staging(id, attempt: folder)
+        try png.write(to: stage.appendingPathComponent(name))
+        let committed = DownloadedFile(id: fileID, fileName: name,
+            relativePath: "outputs/\(id.rawValue.uuidString)/\(folder.uuidString)/\(name)", bytes: Int64(png.count), kind: .image)
+        try h.files.publish(stage, files: [committed])
+        var value = try h.store.load()
+        value.ownership[id.rawValue.uuidString] = Ownership(files: [committed], deleting: false)
+        value.tasks[0].parts = [StoredPart(key: "fixture-part", files: [committed])]
+        value.tasks[0].partTotal = 2
+        try h.store.save(value)
+        h.files.failRemove([pending.id])
+        return (id, committed, pending)
+    }
+
+    @Test func deletionReportsPendingRollbackAndCanRetryWithoutOwnership() async throws {
+        let h = try Harness(); defer { try? h.cleanup() }
+        let (id, committed, pending) = try interruptedSaveWithOwner(h)
+        let manager = try h.manager()
+        let result = try await manager.deleteFiles(for: id)
+        #expect(result.deleted == [committed])
+        #expect(!result.fullyDeleted)
+        #expect(result.failed == [FileDeletionFailure(fileID: pending.id, error: .cleanupFailed)])
+        let saved = try h.store.load()
+        #expect(saved.ownership.isEmpty)
+        #expect(saved.tasks.first?.state == .deletionIncomplete(remainingFiles: []))
+        #expect(saved.tasks.first?.journal == [pending])
+        #expect(saved.tasks.first?.parts == nil)
+        #expect(saved.ownershipConflicts().isEmpty)
+        #expect(await queueSnapshot(manager).tasks.first?.pendingRollback == 1)
+        try await manager.clearHistory()
+        #expect(try h.store.load().tasks.first?.id == id)
+        let blocked = try await manager.deleteFiles(for: id)
+        #expect(!blocked.fullyDeleted)
+        #expect(try h.store.load().tasks.first?.journal == [pending])
+        await expectError(.cleanupFailed) { try await manager.retry(id) }
+        h.files.failRemove([])
+        let finished = try await manager.deleteFiles(for: id)
+        #expect(finished.fullyDeleted)
+        #expect(try h.store.load().tasks.isEmpty)
+        #expect(try h.store.load().ownership.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: h.files.base.root.appendingPathComponent(pending.relativePath).path))
+        try await manager.shutdown()
+    }
+
+    @Test(arguments: [false, true])
+    func interruptedDeletionPreservesRollbackUntilCleanup(_ restart: Bool) async throws {
+        let h = try Harness(); defer { try? h.cleanup() }
+        let (id, committed, pending) = try interruptedSaveWithOwner(h)
+        let manager = try h.manager()
+        h.store.failNextWrite(offset: 2)
+        await expectError(.storageUnavailable) { _ = try await manager.deleteFiles(for: id) }
+        #expect(try h.store.load().ownership[id.rawValue.uuidString]?.deleting == true)
+        #expect(!FileManager.default.fileExists(atPath: h.files.base.root.appendingPathComponent(committed.relativePath).path))
+        let recovered: DownloadManager
+        if restart {
+            recovered = try h.manager()
+        } else {
+            try await manager.retryCleanup(id)
+            recovered = manager
+        }
+        let saved = try h.store.load()
+        #expect(saved.ownership.isEmpty)
+        #expect(saved.tasks.first?.journal == [pending])
+        #expect(saved.tasks.first?.state == .deletionIncomplete(remainingFiles: []))
+        #expect(saved.ownershipConflicts().isEmpty)
+        #expect(await queueSnapshot(recovered).tasks.first?.pendingRollback == 1)
+        h.files.failRemove([])
+        if restart {
+            try await recovered.shutdown()
+            let clean = try h.manager()
+            #expect(try await clean.history().isEmpty)
+            try await clean.shutdown()
+        } else {
+            try await recovered.retry(id)
+            #expect(try await recovered.history().isEmpty)
+            try await recovered.shutdown()
+        }
+        #expect(try h.store.load().tasks.isEmpty)
+        #expect(try h.store.load().ownership.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: h.files.base.root.appendingPathComponent(pending.relativePath).path))
+        #expect(await h.transport.counts().downloads == 0)
+    }
+
     @Test func fileThatCannotBeRemovedStaysOnRecordUntilCleaned() async throws {
         let h = try Harness(); defer { try? h.cleanup() }
         let (id, file) = try interruptedSave(h)

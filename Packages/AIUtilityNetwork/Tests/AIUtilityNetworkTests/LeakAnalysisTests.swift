@@ -5,6 +5,7 @@ import Testing
 /// Documentation addresses only (RFC 5737 / RFC 3849), private-use AS numbers.
 private let homeIP = "198.51.100.20"
 private let exitIP = "203.0.113.10"
+private let matchingWebCandidate = ICECandidate(address: exitIP, port: 50000, kind: .srflx, isMDNS: false)
 private let geo: [String: IPGeo] = [
     homeIP: IPGeo(ip: homeIP, countryCode: "AA", country: "Home", asn: 64501, organization: "Home ISP"),
     exitIP: IPGeo(ip: exitIP, countryCode: "BB", country: "Exit", asn: 64500, organization: "Exit Hosting"),
@@ -57,7 +58,7 @@ struct LeakAnalysisTests {
         #expect(findings.first?.severity == .info) // Never shown as passed without a VPN / proxy.
         #expect(LeakAnalysis.verdict(o) == .notApplicable)
         #expect(findings.allSatisfy { $0.severity != .warning })
-        #expect(severities(findings, .webRTC) == [.clear])
+        #expect(severities(findings, .webRTC) == [.info])
         #expect(severities(findings, .dns) == [.info])
     }
 
@@ -152,8 +153,8 @@ struct LeakAnalysisTests {
     }
 
     @Test func vpnWithEveryCheckComparableAndMatchingIsClear() {
-        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP), webRTC: [],
-                                 dns: allDNS("203.0.113.53"), geo: geo)
+        let o = LeakObservations(tunnel: vpn, egress: egress(exitIP, v6: "2001:db8::20"), stun: allSTUN(exitIP),
+                                 webRTC: [matchingWebCandidate], dns: allDNS("203.0.113.53"), geo: geo)
         let findings = LeakAnalysis.findings(o)
         #expect(LeakAnalysis.verdict(o) == .clear)
         #expect(findings.first?.title == "未发现异常")
@@ -183,8 +184,8 @@ struct LeakAnalysisTests {
         #expect(LeakAnalysis.verdict(o) == .inconclusive)
     }
 
-    /// Everything complete and matching (the clear case), with one probe left unfinished.
-    private func almostClear(stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate]? = [],
+    /// Everything complete and matching unless a test overrides a probe.
+    private func almostClear(stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate]? = [matchingWebCandidate],
                              dns: [String: DNSWhoami.Answer?] = allDNS("203.0.113.53"),
                              egress observations: [EgressObservation.Source: EgressObservation?] = egress(exitIP, v6: "2001:db8::20")) -> LeakObservations {
         LeakObservations(tunnel: vpn, egress: observations, stun: stun, webRTC: webRTC, dns: dns, geo: geo)
@@ -202,6 +203,33 @@ struct LeakAnalysisTests {
     @Test func missingSTUNServerCountsAsUnfinished() {
         let o = almostClear(stun: [STUN.servers[0].name: STUN.Endpoint(address: exitIP, port: 5000)])
         #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive])
+    }
+
+    @Test func completedPageWithoutComparablePublicCandidatesIsNotClear() {
+        let hidden = ICECandidate(address: "fixture.local", port: 50001, kind: .host, isMDNS: true)
+        let relay = ICECandidate(address: exitIP, port: 50002, kind: .relay, isMDNS: false)
+        let cases: [[ICECandidate]] = [[], [hidden], [relay]]
+        for candidates in cases {
+            var o = almostClear(webRTC: candidates)
+            for tunnel in [vpn, TunnelState(vpnInterfaces: [], httpProxy: true)] {
+                o.tunnel = tunnel
+                let findings = LeakAnalysis.findings(o)
+                #expect(o.webRTCComplete && o.webRTCGaps.isEmpty)
+                #expect(severities(findings, .webRTC) == [.inconclusive])
+                #expect(severities(findings, .dns) == [.clear])
+                #expect(severities(findings, .ipv6) == [.clear])
+                #expect(findings.first { $0.kind == .webRTC }?.detail.contains("没有提供可比较的公网候选地址") == true)
+                #expect(LeakAnalysis.verdict(o) == .inconclusive)
+            }
+        }
+    }
+
+    @Test func emptyPageDoesNotHideNativeMismatch() {
+        let o = almostClear(stun: allSTUN(homeIP), webRTC: [])
+        let finding = LeakAnalysis.findings(o).first { $0.kind == .webRTC }
+        #expect(finding?.severity == .warning)
+        #expect(finding?.confirmedExposure == false)
+        #expect(LeakAnalysis.verdict(o) == .anomaly)
     }
 
     @Test func noWebRTCResultIsNotClear() {
@@ -375,9 +403,13 @@ struct LeakAnalysisTests {
     @Test func privateHostCandidateStaysALANNote() {
         // A private host address is the LAN note's business, not an unexplained UDP address.
         let lan = ICECandidate("candidate:2 1 udp 2122260223 192.168.1.20 50001 typ host")
-        let o = almostClear(webRTC: [lan].compactMap { $0 })
-        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear, .info])
-        #expect(LeakAnalysis.verdict(o) == .clear)
+        let candidates = [lan].compactMap { $0 }
+        let o = almostClear(webRTC: candidates)
+        #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive, .info])
+        #expect(LeakAnalysis.verdict(o) == .inconclusive)
+        let matching = almostClear(webRTC: candidates + [matchingWebCandidate])
+        #expect(severities(LeakAnalysis.findings(matching), .webRTC) == [.clear, .info])
+        #expect(LeakAnalysis.verdict(matching) == .clear)
     }
 
     @Test func publicHostCandidateWithoutVPNIsOnlyInformation() {
@@ -430,7 +462,7 @@ struct LeakEvidenceTests {
     ]) { first, _ in first }
 
     private func complete(egress observations: [EgressObservation.Source: EgressObservation?] = egress(exitIP, v6: "2001:db8::20"),
-                          stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate] = [],
+                          stun: [String: STUN.Endpoint?] = allSTUN(exitIP), webRTC: [ICECandidate] = [matchingWebCandidate],
                           dns: [String: DNSWhoami.Answer?] = allDNS("203.0.113.53"), geo table: [String: IPGeo] = geo) -> LeakObservations {
         LeakObservations(tunnel: vpn, egress: observations, stun: stun, webRTC: webRTC, dns: dns, geo: table)
     }
@@ -629,8 +661,8 @@ struct LeakEvidenceTests {
         for address in ["192.168.1.20", "100.64.0.9", "fe80::1%en0", "fd00::9"] {
             let host = ICECandidate("candidate:3 1 udp 2122260223 \(address) 50002 typ host")
             let o = complete(webRTC: [host].compactMap { $0 })
-            #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.clear, .info], "\(address)")
-            #expect(LeakAnalysis.verdict(o) == .clear, "\(address)")
+            #expect(severities(LeakAnalysis.findings(o), .webRTC) == [.inconclusive, .info], "\(address)")
+            #expect(LeakAnalysis.verdict(o) == .inconclusive, "\(address)")
         }
     }
 

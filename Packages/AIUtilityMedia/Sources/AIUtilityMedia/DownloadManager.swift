@@ -102,6 +102,12 @@ public actor DownloadManager {
             }
         }
         reconcileDeletions(&value, env: env)
+        // Startup may have finished the last rollback of an otherwise deleted task.
+        let owners = value.ownership
+        value.tasks.removeAll { task in
+            guard case .deletionIncomplete(let remaining) = task.state else { return false }
+            return remaining.isEmpty && task.journal == nil && owners[task.id.rawValue.uuidString] == nil
+        }
         // Nothing runs yet: attempt folders and metadata files left by an earlier run have no owner any more.
         env.files.sweepStaging(); env.client.sweepScratch()
         for i in value.tasks.indices {
@@ -149,7 +155,7 @@ public actor DownloadManager {
             if let index = value.tasks.firstIndex(where: { $0.id.rawValue.uuidString == key }) {
                 value.tasks[index].identity = nil; value.tasks[index].parts = nil; value.tasks[index].partTotal = nil
                 value.tasks[index].legacyFiles = nil
-                if remaining.isEmpty { value.tasks.remove(at: index) }
+                if remaining.isEmpty && value.tasks[index].journal == nil { value.tasks.remove(at: index) }
                 else { value.tasks[index].state = .deletionIncomplete(remainingFiles: remaining) }
             }
         }
@@ -262,6 +268,11 @@ public actor DownloadManager {
         guard !conflicts.contains(id.rawValue.uuidString) else { throw .integrityMismatch }
         switch manifest.tasks[index].state {
         case .failed, .cancelled, .interrupted: break
+        case .deletionIncomplete(let remaining) where remaining.isEmpty && manifest.tasks[index].journal != nil:
+            // Only the rollback remains. Retrying finishes deletion without restarting a download.
+            let result = try await deleteFiles(for: id)
+            guard result.fullyDeleted else { throw .cleanupFailed }
+            return
         case .completed(let files):
             guard files.contains(where: { (try? env.files.locate($0)) == nil }) else { throw .invalidState }
         default: throw .invalidState
@@ -358,7 +369,11 @@ public actor DownloadManager {
         let index = manifest.tasks.firstIndex(where: { $0.id == id })
         if let index, !manifest.tasks[index].state.terminal { throw .invalidState }
         let key = id.rawValue.uuidString
-        guard var owner = manifest.ownership[key], !owner.deleting else { throw .notFound }
+        let hasJournal = index.map { manifest.tasks[$0].journal != nil } ?? false
+        guard manifest.ownership[key] != nil || hasJournal else { throw .notFound }
+        // A previous deletion may have removed every committed file while rollback was still pending.
+        var owner = manifest.ownership[key] ?? Ownership(files: [], deleting: false)
+        guard !owner.deleting else { throw .notFound }
         // Records of this task contradict others (a file may belong to another task): nothing is removed.
         guard !conflicts.contains(key) else { throw .integrityMismatch }
         if Task.isCancelled { throw .cancelled }
@@ -377,13 +392,16 @@ public actor DownloadManager {
         if remaining.isEmpty { next.ownership.removeValue(forKey: key) }
         else { next.ownership[key] = Ownership(files: remaining, deleting: false) }
         if let index = next.tasks.firstIndex(where: { $0.id == id }) {
-            // Files of an interrupted save (journal) go too; any left keep the row as their record.
-            if let journal = next.tasks[index].journal { next.tasks[index].journal = Self.rollBack(journal, env: env) }
+            // Pending rollback files stay in the journal and never become committed, exportable files.
+            if let journal = next.tasks[index].journal {
+                let pending = Self.rollBack(journal, env: env)
+                next.tasks[index].journal = pending
+                for file in pending ?? [] {
+                    failed.append(FileDeletionFailure(fileID: file.id, error: .cleanupFailed))
+                }
+            }
             if remaining.isEmpty && next.tasks[index].journal == nil { next.tasks.remove(at: index) }
-            else if remaining.isEmpty {
-                next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
-                next.tasks[index].legacyFiles = nil
-            } else {
+            else {
                 next.tasks[index].identity = nil; next.tasks[index].parts = nil; next.tasks[index].partTotal = nil
                 next.tasks[index].legacyFiles = nil
                 next.tasks[index].state = .deletionIncomplete(remainingFiles: remaining)
@@ -392,8 +410,8 @@ public actor DownloadManager {
         let owners = next.ownership // Not read through `next` inside the closure: overlapping access.
         next.tasks.removeAll { task in
             guard case .duplicate(let existing) = task.state, existing == id else { return false }
-            // A duplicate row that owns files of its own (an earlier download) stays, so those files remain reachable.
-            return owners[task.id.rawValue.uuidString] == nil
+            // A duplicate may still be the only record of its own files or pending rollback.
+            return owners[task.id.rawValue.uuidString] == nil && task.journal == nil
         }
         do { try commit(next) }
         catch { blockingError = .storageUnavailable; broadcast(); throw .storageUnavailable }

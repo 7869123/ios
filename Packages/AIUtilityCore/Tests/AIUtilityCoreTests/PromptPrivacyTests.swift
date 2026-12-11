@@ -76,6 +76,77 @@ private let suspiciousPrompts = [
     await #expect(throws: AIUtilityError.notConfigured) { try await unconfigured.savePrompt("prompt", for: .videoSubtitle) }
 }
 
+@Test func promptSaveIsRefusedDuringCredentialValidationAndRechecksAfterCommit() async throws {
+    let credentials = TestCredentialStore()
+    let adapter = GatedAdapter()
+    let service = ProviderGateway(adapters: [adapter], budget: CallBudget(), retry: RetryPolicy(maxRetries: 0))
+    let coordinator = ConfigurationCoordinator(store: credentials, gateway: service)
+    let store = TestLocalStore()
+    let preferences = TranslationPreferences(store: store)
+    let engine = TranslationEngine(configurations: coordinator, gateway: service, preferences: preferences)
+    try await engine.savePrompt("Keep the original wording", for: .videoSubtitle)
+    let before = try store.read(.translationPreferences)
+    let validation = Task {
+        try await coordinator.saveKey(provider: .openAI, key: APIKey("fixture-prompt-key"),
+                                      models: [.videoSubtitle: "fixture-model"])
+    }
+    await adapter.waitUntilEntered()
+    await #expect(throws: AIUtilityError.configurationBusy) {
+        try await engine.savePrompt("Updated wording", for: .videoSubtitle)
+    }
+    await adapter.release()
+    try await validation.value
+    await #expect(throws: AIUtilityError.privacyViolation) {
+        try await engine.savePrompt("Remember fixture-prompt-key", for: .videoSubtitle)
+    }
+    #expect(try store.read(.translationPreferences) == before)
+    try await engine.savePrompt("Updated wording", for: .videoSubtitle)
+    #expect(try await preferences.prompt(for: .videoSubtitle) == "Updated wording")
+    try await coordinator.removeKey(provider: .openAI)
+}
+
+@Test func configuringAnotherProviderCancelsInFlightTranslation() async throws {
+    let credentials = TestCredentialStore()
+    try credentials.replace(provider: .openAI, configuration: ProviderConfiguration(key: APIKey("fixture-primary-key"),
+        models: [.videoSubtitle: "fixture-model"]))
+    let validation = ScriptedTransport([success(.deepSeek)])
+    let coordinator = ConfigurationCoordinator(store: credentials, gateway: gateway(.deepSeek, validation))
+    let transport = ScriptedTransport([.waitForCancellation, .echoInput])
+    let engine = TranslationEngine(configurations: coordinator, gateway: gateway(.openAI, transport))
+    let request = Task {
+        try await engine.translate("Hello", provider: .openAI, feature: .videoSubtitle, timeout: 5)
+    }
+    await transport.waitForFirstCall()
+    try await coordinator.saveKey(provider: .deepSeek, key: APIKey("fixture-secondary-key"),
+                                  models: [.videoSubtitle: "fixture-secondary-model"])
+    await #expect(throws: AIUtilityError.cancelled) { _ = try await request.value }
+    #expect(await coordinator.bindingRevision(provider: .openAI) == 0)
+    let text = "Hello fixture-secondary-key"
+    #expect(try await engine.translate(text, provider: .openAI, feature: .videoSubtitle) == text)
+    let requests = await transport.requests
+    #expect(requests.count == 2)
+    let body = try #require(requests.last?.httpBody)
+    #expect(!String(decoding: body, as: UTF8.self).contains("fixture-secondary-key"))
+}
+
+@Test func removingAnotherProviderDiscardsLateTranslationSuccess() async throws {
+    let credentials = TestCredentialStore()
+    try credentials.replace(provider: .openAI, configuration: ProviderConfiguration(key: APIKey("fixture-primary-key"),
+        models: [.videoSubtitle: "fixture-model"]))
+    try credentials.replace(provider: .deepSeek, configuration: ProviderConfiguration(key: APIKey("fixture-secondary-key"),
+        models: [.videoSubtitle: "fixture-secondary-model"]))
+    let adapter = GatedAdapter()
+    let service = ProviderGateway(adapters: [adapter], budget: CallBudget(), retry: RetryPolicy(maxRetries: 0))
+    let coordinator = ConfigurationCoordinator(store: credentials, gateway: service)
+    let engine = TranslationEngine(configurations: coordinator, gateway: service)
+    let request = Task { try await engine.translate("Hello", provider: .openAI, feature: .videoSubtitle) }
+    await adapter.waitUntilEntered()
+    try await coordinator.removeKey(provider: .deepSeek)
+    await adapter.release()
+    await #expect(throws: AIUtilityError.cancelled) { _ = try await request.value }
+    #expect(await coordinator.bindingRevision(provider: .openAI) == 0)
+}
+
 @Test func legacySavedPromptIsFullyRedactedBeforeSending() async throws {
     // A prompt written before the save-time check existed (or edited on disk) bypasses savePrompt.
     let legacy = "Style guide by person@example.com. Keys: sk-test-legacyprompt12345 plain-other-test-key plain-current-test-key "
